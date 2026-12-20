@@ -3,6 +3,7 @@
 #include "airplay-h264.h"
 #include "airplay-log-filter.h"
 #include "airplay-video-format.h"
+#include "d3d11-zero-copy.h"
 #include "scrcpy-disconnected-frame.h"
 
 #include <media-io/video-io.h>
@@ -21,6 +22,7 @@ extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavutil/error.h>
 #include <libavutil/frame.h>
+#include <libavutil/hwcontext.h>
 #include <libavutil/pixdesc.h>
 }
 
@@ -32,6 +34,40 @@ extern "C" {
 namespace {
 
 constexpr const char *kAirPlayDllName = "airplay2dll.dll";
+
+std::mutex g_airplay_start_env_mutex;
+
+class ScopedEnvOverride {
+public:
+  ScopedEnvOverride(const char *name, const char *value) : name_(name)
+  {
+    DWORD len = GetEnvironmentVariableA(name, nullptr, 0);
+    if (len > 0) {
+      had_previous_ = true;
+      previous_.resize(len, '\0');
+      DWORD written = GetEnvironmentVariableA(name, previous_.data(), len);
+      previous_.resize(written);
+    }
+    SetEnvironmentVariableA(name, value);
+  }
+
+  ~ScopedEnvOverride()
+  {
+    if (had_previous_) {
+      SetEnvironmentVariableA(name_.c_str(), previous_.c_str());
+    } else {
+      SetEnvironmentVariableA(name_.c_str(), nullptr);
+    }
+  }
+
+  ScopedEnvOverride(const ScopedEnvOverride &) = delete;
+  ScopedEnvOverride &operator=(const ScopedEnvOverride &) = delete;
+
+private:
+  std::string name_;
+  std::string previous_;
+  bool had_previous_ = false;
+};
 
 std::string trim_string(std::string value)
 {
@@ -72,7 +108,7 @@ std::string module_directory()
 
   std::array<char, MAX_PATH> path = {};
   DWORD len = GetModuleFileNameA(module, path.data(),
-                                static_cast<DWORD>(path.size()));
+                                 static_cast<DWORD>(path.size()));
   if (!len || len >= path.size()) {
     return {};
   }
@@ -108,11 +144,6 @@ Fn resolve_export(HMODULE library, std::initializer_list<const char *> names)
     }
   }
   return nullptr;
-}
-
-enum video_colorspace airplay_colorspace_for_height(uint32_t height)
-{
-  return height >= 720 ? VIDEO_CS_709 : VIDEO_CS_601;
 }
 
 enum speaker_layout speaker_layout_for_channels(uint16_t channels)
@@ -152,155 +183,32 @@ bool is_encoded_h264_frame(const SFgVideoFrame *frame)
          frame->width == 0 && frame->height == 0;
 }
 
-enum video_colorspace obs_colorspace_for_avframe(const AVFrame *frame)
+AVPixelFormat find_d3d11va_pix_fmt(const AVCodec *codec)
 {
-  switch (frame->colorspace) {
-  case AVCOL_SPC_BT470BG:
-  case AVCOL_SPC_SMPTE170M:
-  case AVCOL_SPC_SMPTE240M:
-    return VIDEO_CS_601;
-  case AVCOL_SPC_BT709:
-    return VIDEO_CS_709;
-  default:
-    return frame->height >= 720 ? VIDEO_CS_709 : VIDEO_CS_601;
-  }
-}
-
-enum video_range_type obs_range_for_avframe(const AVFrame *frame)
-{
-  const AVPixelFormat format = static_cast<AVPixelFormat>(frame->format);
-  return frame->color_range == AVCOL_RANGE_JPEG ||
-                 airplay_pixel_format_implies_full_range(format)
-             ? VIDEO_RANGE_FULL
-             : VIDEO_RANGE_PARTIAL;
-}
-
-bool obs_format_for_avframe(const AVFrame *frame, enum video_format &format)
-{
-  switch (airplay_video_format_from_av_pixel_format(
-      static_cast<AVPixelFormat>(frame->format))) {
-  case AirPlayVideoFormat::I420:
-    format = VIDEO_FORMAT_I420;
-    return true;
-  case AirPlayVideoFormat::NV12:
-    format = VIDEO_FORMAT_NV12;
-    return true;
-  default:
-    return false;
-  }
-}
-
-bool has_readable_plane(const AVFrame *frame, int plane, size_t row_bytes,
-                        int rows)
-{
-  if (!frame || plane < 0 || plane >= AV_NUM_DATA_POINTERS || rows <= 0 ||
-      row_bytes == 0 || !frame->data[plane] || frame->linesize[plane] <= 0 ||
-      static_cast<size_t>(frame->linesize[plane]) < row_bytes) {
-    return false;
-  }
-  return true;
-}
-
-bool has_readable_8bit_layout(const AVFrame *frame, enum video_format format,
-                              int width, int height)
-{
-  if (!frame || width <= 0 || height <= 0) {
-    return false;
-  }
-  const int chroma_width = (width + 1) / 2;
-  const int chroma_height = (height + 1) / 2;
-
-  if (format == VIDEO_FORMAT_I420) {
-    return (frame->format == AV_PIX_FMT_YUV420P ||
-            frame->format == AV_PIX_FMT_YUVJ420P) &&
-           has_readable_plane(frame, 0, static_cast<size_t>(width), height) &&
-           has_readable_plane(frame, 1, static_cast<size_t>(chroma_width),
-                              chroma_height) &&
-           has_readable_plane(frame, 2, static_cast<size_t>(chroma_width),
-                              chroma_height);
-  }
-
-  if (format == VIDEO_FORMAT_NV12) {
-    const size_t chroma_row_bytes = static_cast<size_t>(chroma_width) * 2;
-    return frame->format == AV_PIX_FMT_NV12 &&
-           has_readable_plane(frame, 0, static_cast<size_t>(width), height) &&
-           has_readable_plane(frame, 1, chroma_row_bytes, chroma_height);
-  }
-
-  return false;
-}
-
-bool copy_frame_to_contiguous_obs_buffer(const AVFrame *frame, int width,
-                                         int height, enum video_format format,
-                                         obs_source_frame &obs_frame,
-                                         std::vector<uint8_t> &storage)
-{
-  if (!frame || !has_readable_8bit_layout(frame, format, width, height)) {
-    return false;
-  }
-
-  const int chroma_width = (width + 1) / 2;
-  const int chroma_height = (height + 1) / 2;
-  const size_t y_size =
-      static_cast<size_t>(width) * static_cast<size_t>(height);
-
-  if (format == VIDEO_FORMAT_I420) {
-    const size_t uv_size =
-        static_cast<size_t>(chroma_width) * static_cast<size_t>(chroma_height);
-    storage.resize(y_size + uv_size * 2);
-    uint8_t *const y = storage.data();
-    uint8_t *const u = y + y_size;
-    uint8_t *const v = u + uv_size;
-
-    for (int row = 0; row < height; ++row) {
-      memcpy(y + static_cast<size_t>(row) * width,
-             frame->data[0] + static_cast<size_t>(row) * frame->linesize[0],
-             width);
+  for (int index = 0;; ++index) {
+    const AVCodecHWConfig *config = avcodec_get_hw_config(codec, index);
+    if (!config) {
+      return AV_PIX_FMT_NONE;
     }
-    for (int row = 0; row < chroma_height; ++row) {
-      memcpy(u + static_cast<size_t>(row) * chroma_width,
-             frame->data[1] + static_cast<size_t>(row) * frame->linesize[1],
-             chroma_width);
-      memcpy(v + static_cast<size_t>(row) * chroma_width,
-             frame->data[2] + static_cast<size_t>(row) * frame->linesize[2],
-             chroma_width);
+    if (config->device_type == AV_HWDEVICE_TYPE_D3D11VA &&
+        (config->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX)) {
+      return config->pix_fmt;
     }
-
-    obs_frame.data[0] = y;
-    obs_frame.data[1] = u;
-    obs_frame.data[2] = v;
-    obs_frame.linesize[0] = static_cast<uint32_t>(width);
-    obs_frame.linesize[1] = static_cast<uint32_t>(chroma_width);
-    obs_frame.linesize[2] = static_cast<uint32_t>(chroma_width);
-    return true;
   }
+}
 
-  if (format == VIDEO_FORMAT_NV12) {
-    const size_t uv_stride = static_cast<size_t>(chroma_width) * 2;
-    const size_t uv_size = uv_stride * static_cast<size_t>(chroma_height);
-    storage.resize(y_size + uv_size);
-    uint8_t *const y = storage.data();
-    uint8_t *const uv = y + y_size;
-
-    for (int row = 0; row < height; ++row) {
-      memcpy(y + static_cast<size_t>(row) * width,
-             frame->data[0] + static_cast<size_t>(row) * frame->linesize[0],
-             width);
+AVPixelFormat select_airplay_hw_format(AVCodecContext *ctx,
+                                       const AVPixelFormat *formats)
+{
+  const auto *desired = static_cast<const int *>(ctx->opaque);
+  if (desired && *desired != AV_PIX_FMT_NONE) {
+    for (const AVPixelFormat *fmt = formats; *fmt != AV_PIX_FMT_NONE; ++fmt) {
+      if (static_cast<int>(*fmt) == *desired) {
+        return *fmt;
+      }
     }
-    for (int row = 0; row < chroma_height; ++row) {
-      memcpy(uv + static_cast<size_t>(row) * uv_stride,
-             frame->data[1] + static_cast<size_t>(row) * frame->linesize[1],
-             uv_stride);
-    }
-
-    obs_frame.data[0] = y;
-    obs_frame.data[1] = uv;
-    obs_frame.linesize[0] = static_cast<uint32_t>(width);
-    obs_frame.linesize[1] = static_cast<uint32_t>(uv_stride);
-    return true;
   }
-
-  return false;
+  return avcodec_default_get_format(ctx, formats);
 }
 
 } // namespace
@@ -442,12 +350,45 @@ private:
   std::atomic<AirPlayRuntime *> runtime_{nullptr};
 };
 
-AirPlayRuntime::AirPlayRuntime(obs_source_t *source) : source_(source) {}
+AirPlayRuntime::AirPlayRuntime(obs_source_t *source)
+    : source_(source), presenter_(std::make_unique<ObsVideoPresenter>())
+{
+  telemetry_.state = "Disabled";
+  telemetry_.codec = "h264";
+}
 
 AirPlayRuntime::~AirPlayRuntime()
 {
   stop();
   unload_library();
+}
+
+void AirPlayRuntime::initialize_obs_graphics()
+{
+  if (presenter_) {
+    presenter_->initialize_obs_graphics_info();
+  }
+}
+
+void AirPlayRuntime::destroy_obs_resources()
+{
+  stop();
+  if (presenter_) {
+    presenter_->destroy_obs_resources();
+  }
+}
+
+void AirPlayRuntime::render(gs_effect_t *effect)
+{
+  if (presenter_) {
+    presenter_->render(effect);
+  }
+}
+
+StreamTelemetrySnapshot AirPlayRuntime::telemetry_snapshot() const
+{
+  std::lock_guard<std::mutex> lock(telemetry_mutex_);
+  return telemetry_;
 }
 
 bool AirPlayRuntime::start(const AirPlaySettings &settings)
@@ -467,6 +408,7 @@ bool AirPlayRuntime::start(const AirPlaySettings &settings)
   unsupported_media_logged_ = false;
   unsupported_audio_logged_ = false;
   disconnected_frame_visible_ = false;
+  logged_zero_copy_fallback_ = false;
 
   if (!logged_first_video_frame_ && settings_.display_width > 0 &&
       settings_.display_height > 0) {
@@ -476,16 +418,18 @@ bool AirPlayRuntime::start(const AirPlaySettings &settings)
 
   if (settings_.show_disconnected_frame) {
     output_disconnected_frame();
-  } else {
-    obs_source_output_video(source_, nullptr);
+  } else if (presenter_) {
+    presenter_->clear();
   }
 
   if (!load_library()) {
     stopping_ = true;
     disconnected_frame_visible_ = false;
-    if (source_) {
-      obs_source_output_video(source_, nullptr);
+    if (presenter_) {
+      presenter_->clear();
     }
+    std::lock_guard<std::mutex> tlock(telemetry_mutex_);
+    telemetry_.state = "Error (airplay2dll.dll not found)";
     return false;
   }
 
@@ -495,55 +439,150 @@ bool AirPlayRuntime::start(const AirPlaySettings &settings)
   strncpy_s(receiver_name.data(), receiver_name.size(),
             settings_.receiver_name.c_str(), _TRUNCATE);
 
-  if (fg_server_start_with_display_ && settings_.display_width > 0 &&
-      settings_.display_height > 0) {
-    server_ = fg_server_start_with_display_(
-        receiver_name.data(), static_cast<unsigned int>(settings_.raop_port),
-        static_cast<unsigned int>(settings_.airplay_port),
-        callback_proxy_.get(), nullptr, settings_.display_width,
-        settings_.display_height);
-    blog(LOG_INFO,
-         "[obs-airplay-source] receiver advertised canvas: %ux%u (%s)",
-         settings_.display_width, settings_.display_height,
-         settings_.resolution.c_str());
-  } else if (fg_server_start_headless_) {
-    server_ = fg_server_start_headless_(
-        receiver_name.data(), static_cast<unsigned int>(settings_.raop_port),
-        static_cast<unsigned int>(settings_.airplay_port),
-        callback_proxy_.get());
-  } else if (fg_server_start_) {
-    server_ = fg_server_start_(
-        receiver_name.data(), static_cast<unsigned int>(settings_.raop_port),
-        static_cast<unsigned int>(settings_.airplay_port),
-        callback_proxy_.get(), nullptr);
-  } else if (fg_server_start_legacy_) {
-    server_ = fg_server_start_legacy_(
-        receiver_name.data(), static_cast<unsigned int>(settings_.raop_port),
-        static_cast<unsigned int>(settings_.airplay_port),
-        callback_proxy_.get());
+  // Per-source network interface binding (v1.0.0):
+  // If user selected a specific adapter, start airplay2dll with external DNS-SD
+  // enabled and register _airplay._tcp + _raop._tcp exclusively on that adapter's
+  // Windows IfIndex via Apple Bonjour (dnssd.dll).
+  AirPlayNetworkInterface selected_iface;
+  bool use_bound_interface = false;
+  if (!settings_.network_interface.empty() &&
+      settings_.network_interface != "auto") {
+    if (resolve_airplay_network_interface(settings_.network_interface,
+                                          selected_iface)) {
+      use_bound_interface = true;
+      bound_interface_label_ =
+          selected_iface.friendly_name + " (" + selected_iface.ipv4 + ")";
+    } else {
+      bound_interface_label_ = "All interfaces (selected adapter offline)";
+      blog(LOG_WARNING,
+           "[obs-airplay-source] configured network interface '%s' is not currently active; falling back to all interfaces",
+           settings_.network_interface.c_str());
+    }
+  } else {
+    bound_interface_label_ = "All interfaces";
+  }
+
+  const AirPlayHardwareAddress hw_addr = compute_airplay_hardware_address(
+      settings_.receiver_name, settings_.raop_port, settings_.airplay_port,
+      use_bound_interface ? selected_iface.id : "");
+
+  auto invoke_fg_start = [&](bool external_dnssd) -> void * {
+    std::lock_guard<std::mutex> env_lock(g_airplay_start_env_mutex);
+    ScopedEnvOverride env_dnssd("MIRRORSIM_EXTERNAL_DNSSD",
+                                external_dnssd ? "1" : nullptr);
+    const bool set_custom_mac =
+        external_dnssd ||
+        settings_.receiver_name != kDefaultAirPlayReceiverName ||
+        settings_.raop_port != kDefaultAirPlayRaopPort ||
+        settings_.airplay_port != kDefaultAirPlayPort;
+    ScopedEnvOverride env_mac("MIRRORSIM_HARDWARE_ADDRESS",
+                              set_custom_mac ? hw_addr.hex12.c_str() : nullptr);
+
+    if (fg_server_start_with_display_ && settings_.display_width > 0 &&
+        settings_.display_height > 0) {
+      return fg_server_start_with_display_(
+          receiver_name.data(), static_cast<unsigned int>(settings_.raop_port),
+          static_cast<unsigned int>(settings_.airplay_port),
+          callback_proxy_.get(), nullptr, settings_.display_width,
+          settings_.display_height);
+    }
+    if (fg_server_start_headless_) {
+      return fg_server_start_headless_(
+          receiver_name.data(), static_cast<unsigned int>(settings_.raop_port),
+          static_cast<unsigned int>(settings_.airplay_port),
+          callback_proxy_.get());
+    }
+    if (fg_server_start_) {
+      return fg_server_start_(
+          receiver_name.data(), static_cast<unsigned int>(settings_.raop_port),
+          static_cast<unsigned int>(settings_.airplay_port),
+          callback_proxy_.get(), nullptr);
+    }
+    if (fg_server_start_legacy_) {
+      return fg_server_start_legacy_(
+          receiver_name.data(), static_cast<unsigned int>(settings_.raop_port),
+          static_cast<unsigned int>(settings_.airplay_port),
+          callback_proxy_.get());
+    }
+    return nullptr;
+  };
+
+  if (use_bound_interface) {
+    server_ = invoke_fg_start(true);
+    if (server_) {
+      std::string dnssd_err;
+      if (!dnssd_advertiser_.start(
+              selected_iface.if_index, settings_.receiver_name,
+              static_cast<uint16_t>(settings_.raop_port),
+              static_cast<uint16_t>(settings_.airplay_port), hw_addr,
+              &dnssd_err)) {
+        blog(LOG_WARNING,
+             "[obs-airplay-source] interface-bound DNS-SD registration failed (%s); falling back to all interfaces",
+             dnssd_err.c_str());
+        if (fg_server_stop_) {
+          fg_server_stop_(server_);
+        }
+        server_ = nullptr;
+        use_bound_interface = false;
+        bound_interface_label_ = "All interfaces (Bonjour fallback)";
+        server_ = invoke_fg_start(false);
+      } else {
+        blog(LOG_INFO,
+             "[obs-airplay-source] bound AirPlay DNS-SD advertisement to '%s' (IfIndex=%u, MAC=%s)",
+             bound_interface_label_.c_str(), selected_iface.if_index,
+             hw_addr.colon.c_str());
+      }
+    }
+  } else {
+    server_ = invoke_fg_start(false);
   }
 
   if (!server_) {
     blog(LOG_ERROR,
          "[obs-airplay-source] AirPlay receiver failed to start on ports %d/%d",
          settings_.raop_port, settings_.airplay_port);
+    dnssd_advertiser_.stop();
     if (callback_proxy_) {
       callback_proxy_->detach();
       callback_proxy_.reset();
     }
     stopping_ = true;
     disconnected_frame_visible_ = false;
-    if (source_) {
-      obs_source_output_video(source_, nullptr);
+    if (presenter_) {
+      presenter_->clear();
     }
+    std::lock_guard<std::mutex> tlock(telemetry_mutex_);
+    telemetry_.state = "Error (port busy or Bonjour stopped)";
+    telemetry_.bind_interface = bound_interface_label_;
     return false;
   }
 
   running_ = true;
+  {
+    std::lock_guard<std::mutex> tlock(telemetry_mutex_);
+    telemetry_.state = "Listening";
+    telemetry_.device_label.clear();
+    telemetry_.bind_interface = bound_interface_label_;
+    telemetry_.codec = "h264";
+    telemetry_.video_path =
+        (settings_.gpu_zero_copy && presenter_ &&
+         presenter_->obs_supports_d3d11_zero_copy())
+            ? "D3D11VA Zero-Copy GPU (ready)"
+            : "Software H.264 (ready)";
+    telemetry_.width = settings_.display_width;
+    telemetry_.height = settings_.display_height;
+    telemetry_.fps = 0.0;
+    fps_window_start_ = std::chrono::steady_clock::now();
+    fps_window_frames_ = 0;
+    decode_window_ms_sum_ = 0.0;
+    decode_window_ms_max_ = 0.0;
+  }
+
   blog(LOG_INFO,
-       "[obs-airplay-source] receiver '%s' started on RAOP port %d and AirPlay port %d",
+       "[obs-airplay-source] receiver '%s' started on RAOP %d / AirPlay %d (%s, canvas %ux%u)",
        settings_.receiver_name.c_str(), settings_.raop_port,
-       settings_.airplay_port);
+       settings_.airplay_port, bound_interface_label_.c_str(),
+       settings_.display_width, settings_.display_height);
   return true;
 }
 
@@ -551,6 +590,7 @@ void AirPlayRuntime::stop()
 {
   stopping_ = true;
   running_ = false;
+  dnssd_advertiser_.stop();
 
   void *server = nullptr;
   FgServerStopFn stop_fn = nullptr;
@@ -580,6 +620,15 @@ void AirPlayRuntime::stop()
     std::lock_guard<std::mutex> video_lock(video_mutex_);
     reset_h264_decoder();
     config_pending_ = true;
+    if (presenter_) {
+      presenter_->reset_producer();
+    }
+  }
+  {
+    std::lock_guard<std::mutex> tlock(telemetry_mutex_);
+    telemetry_.state = "Stopped";
+    telemetry_.device_label.clear();
+    telemetry_.fps = 0.0;
   }
 
   if (server && stop_fn) {
@@ -615,15 +664,9 @@ void AirPlayRuntime::stop()
   }
 }
 
-uint32_t AirPlayRuntime::width() const
-{
-  return width_.load();
-}
+uint32_t AirPlayRuntime::width() const { return width_.load(); }
 
-uint32_t AirPlayRuntime::height() const
-{
-  return height_.load();
-}
+uint32_t AirPlayRuntime::height() const { return height_.load(); }
 
 bool AirPlayRuntime::load_library()
 {
@@ -690,12 +733,8 @@ bool AirPlayRuntime::load_library()
 
 void AirPlayRuntime::unload_library()
 {
-  // Do NOT call FreeLibrary on airplay2dll during source destruction.
-  // airplay2dll manages active Winsock, crypto, Bonjour, and thread pool resources.
-  // Calling FreeLibrary() unmaps code pages while background helper threads may be
-  // unwinding, triggering Windows Loader Lock deadlocks and access violations that
-  // crash OBS during shutdown (causing the "OBS did not shut down properly" dialog).
-  // Keeping the module pinned ensures Windows unloads it safely at process termination.
+  // Keep airplay2dll resident until process exit to avoid Windows Loader Lock
+  // races while internal Winsock / Bonjour worker threads unwind.
   library_ = nullptr;
   fg_server_start_headless_ = nullptr;
   fg_server_start_with_display_ = nullptr;
@@ -720,8 +759,8 @@ void AirPlayRuntime::clear_video()
 {
   if (stopping_ || !settings_.show_disconnected_frame) {
     disconnected_frame_visible_ = false;
-    if (source_) {
-      obs_source_output_video(source_, nullptr);
+    if (presenter_) {
+      presenter_->clear();
     }
     return;
   }
@@ -757,21 +796,43 @@ void AirPlayRuntime::output_disconnected_frame()
     return;
   }
 
-  obs_source_frame frame = {};
-  frame.data[0] = disconnected.bgra.data();
-  frame.linesize[0] = disconnected.stride;
-  frame.width = disconnected.width;
-  frame.height = disconnected.height;
-  frame.timestamp = os_gettime_ns();
-  frame.format = VIDEO_FORMAT_BGRA;
-  frame.full_range = true;
-  video_format_get_parameters_for_format(
-      VIDEO_CS_SRGB, VIDEO_RANGE_FULL, frame.format, frame.color_matrix,
-      frame.color_range_min, frame.color_range_max);
-  obs_source_output_video(source_, &frame);
+  if (presenter_) {
+    presenter_->submit_cpu_bgra(disconnected.bgra.data(), disconnected.stride,
+                                disconnected.width, disconnected.height);
+  }
   blog(LOG_INFO,
        "[obs-airplay-source] showing device disconnected frame at %ux%u",
        disconnected.width, disconnected.height);
+}
+
+void AirPlayRuntime::update_fps_telemetry_locked(double decode_ms)
+{
+  ++telemetry_.frames_rendered;
+  ++fps_window_frames_;
+  if (decode_ms > 0.0) {
+    decode_window_ms_sum_ += decode_ms;
+    decode_window_ms_max_ = std::max(decode_window_ms_max_, decode_ms);
+  }
+
+  const auto now = std::chrono::steady_clock::now();
+  if (fps_window_start_.time_since_epoch().count() == 0) {
+    fps_window_start_ = now;
+    return;
+  }
+  const double elapsed_s =
+      std::chrono::duration<double>(now - fps_window_start_).count();
+  if (elapsed_s >= 1.0) {
+    telemetry_.fps = static_cast<double>(fps_window_frames_) / elapsed_s;
+    telemetry_.decode_avg_ms =
+        fps_window_frames_ > 0
+            ? decode_window_ms_sum_ / static_cast<double>(fps_window_frames_)
+            : 0.0;
+    telemetry_.decode_max_ms = decode_window_ms_max_;
+    fps_window_start_ = now;
+    fps_window_frames_ = 0;
+    decode_window_ms_sum_ = 0.0;
+    decode_window_ms_max_ = 0.0;
+  }
 }
 
 void AirPlayRuntime::output_airplay_video(const SFgVideoFrame *frame)
@@ -792,7 +853,6 @@ void AirPlayRuntime::output_airplay_video(const SFgVideoFrame *frame)
   const uint32_t h = frame->height;
   const uint32_t chroma_w = (w + 1) / 2;
   const uint32_t chroma_h = h / 2;
-  const uint32_t obs_chroma_h = (h + 1) / 2;
 
   if (frame->pitch[0] < w) {
     return;
@@ -813,54 +873,24 @@ void AirPlayRuntime::output_airplay_video(const SFgVideoFrame *frame)
     return;
   }
 
-  const uint64_t timestamp_ns = os_gettime_ns();
-  obs_source_frame obs_frame = {};
-  obs_frame.format = VIDEO_FORMAT_I420;
-  obs_frame.width = w;
-  obs_frame.height = h;
-  obs_frame.timestamp = timestamp_ns;
-  obs_frame.full_range = false;
-  video_format_get_parameters_for_format(
-      airplay_colorspace_for_height(h), VIDEO_RANGE_PARTIAL,
-      obs_frame.format, obs_frame.color_matrix, obs_frame.color_range_min,
-      obs_frame.color_range_max);
+  const uint8_t *src_y = frame->data;
+  const uint8_t *src_u = frame->data + frame->dataLen[0];
+  const uint8_t *src_v = frame->data + frame->dataLen[0] + frame->dataLen[1];
 
-  const size_t y_size = static_cast<size_t>(w) * h;
-  const size_t uv_size = static_cast<size_t>(chroma_w) * obs_chroma_h;
-  video_buffer_storage_.resize(y_size + uv_size * 2);
-  uint8_t *const y = video_buffer_storage_.data();
-  uint8_t *const u = y + y_size;
-  uint8_t *const v = u + uv_size;
-
-  const uint8_t *const src_y = frame->data;
-  const uint8_t *const src_u = frame->data + frame->dataLen[0];
-  const uint8_t *const src_v =
-      frame->data + frame->dataLen[0] + frame->dataLen[1];
-
-  for (uint32_t row = 0; row < h; ++row) {
-    memcpy(y + static_cast<size_t>(row) * w,
-           src_y + static_cast<size_t>(row) * frame->pitch[0], w);
+  if (presenter_ &&
+      presenter_->submit_cpu_i420(src_y, frame->pitch[0], src_u,
+                                  frame->pitch[1], src_v, frame->pitch[2], w, h,
+                                  h >= 720, false)) {
+    disconnected_frame_visible_ = false;
+    width_ = w;
+    height_ = h;
+    std::lock_guard<std::mutex> tlock(telemetry_mutex_);
+    telemetry_.state = "Streaming";
+    telemetry_.width = w;
+    telemetry_.height = h;
+    telemetry_.video_path = "Raw YUV420 (CPU fallback)";
+    update_fps_telemetry_locked(0.0);
   }
-  for (uint32_t row = 0; row < obs_chroma_h; ++row) {
-    const uint32_t src_row =
-        (row < chroma_h) ? row : (chroma_h > 0 ? chroma_h - 1 : 0);
-    memcpy(u + static_cast<size_t>(row) * chroma_w,
-           src_u + static_cast<size_t>(src_row) * frame->pitch[1], chroma_w);
-    memcpy(v + static_cast<size_t>(row) * chroma_w,
-           src_v + static_cast<size_t>(src_row) * frame->pitch[2], chroma_w);
-  }
-
-  obs_frame.data[0] = y;
-  obs_frame.data[1] = u;
-  obs_frame.data[2] = v;
-  obs_frame.linesize[0] = w;
-  obs_frame.linesize[1] = chroma_w;
-  obs_frame.linesize[2] = chroma_w;
-
-  obs_source_output_video(source_, &obs_frame);
-  disconnected_frame_visible_ = false;
-  width_ = w;
-  height_ = h;
 }
 
 bool AirPlayRuntime::ensure_h264_decoder()
@@ -877,18 +907,66 @@ bool AirPlayRuntime::ensure_h264_decoder()
 
   video_decoder_ = avcodec_alloc_context3(codec);
   video_frame_ = av_frame_alloc();
+  video_sw_frame_ = av_frame_alloc();
   video_packet_ = av_packet_alloc();
-  if (!video_decoder_ || !video_frame_ || !video_packet_) {
+  if (!video_decoder_ || !video_frame_ || !video_sw_frame_ || !video_packet_) {
     blog(LOG_ERROR, "[obs-airplay-source] could not allocate H.264 decoder");
     reset_h264_decoder();
     return false;
   }
 
   video_decoder_->flags |= AV_CODEC_FLAG_LOW_DELAY;
-  video_decoder_->thread_count = 1;
+  video_decoder_->flags2 |= AV_CODEC_FLAG2_FAST;
+  video_decoder_->thread_count = 0;
   video_decoder_->thread_type = FF_THREAD_SLICE;
 
-  const int ret = avcodec_open2(video_decoder_, codec, nullptr);
+  video_hw_decode_ = false;
+  video_hw_format_ = AV_PIX_FMT_NONE;
+
+  const AVPixelFormat d3d_fmt = find_d3d11va_pix_fmt(codec);
+  if (settings_.gpu_zero_copy && d3d_fmt != AV_PIX_FMT_NONE && presenter_ &&
+      presenter_->obs_supports_d3d11_zero_copy()) {
+    LUID obs_luid = {};
+    const bool has_luid = presenter_->obs_adapter_luid(obs_luid);
+    std::string adapter_name;
+    std::string hw_err;
+    if (d3d11_create_hwdevice_for_luid(has_luid ? &obs_luid : nullptr, has_luid,
+                                       false, &video_decoder_->hw_device_ctx,
+                                       &adapter_name, &hw_err)) {
+      video_hw_format_ = static_cast<int>(d3d_fmt);
+      video_decoder_->opaque = &video_hw_format_;
+      video_decoder_->get_format = select_airplay_hw_format;
+      video_hw_decode_ = true;
+      blog(LOG_INFO,
+           "[obs-airplay-source] D3D11VA hardware H.264 decode initialized on GPU '%s'",
+           adapter_name.empty() ? "(default)" : adapter_name.c_str());
+    } else {
+      blog(LOG_WARNING,
+           "[obs-airplay-source] D3D11VA unavailable (%s); falling back to software H.264 decode",
+           hw_err.c_str());
+    }
+  }
+
+  int ret = avcodec_open2(video_decoder_, codec, nullptr);
+  if (ret < 0 && video_hw_decode_) {
+    blog(LOG_WARNING,
+         "[obs-airplay-source] D3D11VA H.264 decoder open failed (%s); falling back to software decode",
+         av_error_string(ret).c_str());
+    avcodec_free_context(&video_decoder_);
+    video_decoder_ = avcodec_alloc_context3(codec);
+    if (!video_decoder_) {
+      reset_h264_decoder();
+      return false;
+    }
+    video_decoder_->flags |= AV_CODEC_FLAG_LOW_DELAY;
+    video_decoder_->flags2 |= AV_CODEC_FLAG2_FAST;
+    video_decoder_->thread_count = 0;
+    video_decoder_->thread_type = FF_THREAD_SLICE;
+    video_hw_decode_ = false;
+    video_hw_format_ = AV_PIX_FMT_NONE;
+    ret = avcodec_open2(video_decoder_, codec, nullptr);
+  }
+
   if (ret < 0) {
     blog(LOG_ERROR, "[obs-airplay-source] could not open H.264 decoder: %s",
          av_error_string(ret).c_str());
@@ -896,7 +974,8 @@ bool AirPlayRuntime::ensure_h264_decoder()
     return false;
   }
 
-  blog(LOG_INFO, "[obs-airplay-source] using OBS-side H.264 decoder");
+  blog(LOG_INFO, "[obs-airplay-source] using OBS-side H.264 decoder (%s)",
+       video_hw_decode_ ? "D3D11VA Zero-Copy GPU" : "software");
   return true;
 }
 
@@ -905,67 +984,106 @@ void AirPlayRuntime::reset_h264_decoder()
   if (video_packet_) {
     av_packet_free(&video_packet_);
   }
+  if (video_sw_frame_) {
+    av_frame_free(&video_sw_frame_);
+  }
   if (video_frame_) {
     av_frame_free(&video_frame_);
   }
   if (video_decoder_) {
     avcodec_free_context(&video_decoder_);
   }
+  video_hw_decode_ = false;
+  video_hw_format_ = AV_PIX_FMT_NONE;
   logged_first_video_frame_ = false;
   logged_first_audio_frame_ = false;
   logged_encoded_video_path_ = false;
   logged_unsupported_video_format_ = false;
+  logged_zero_copy_fallback_ = false;
 }
 
-void AirPlayRuntime::output_decoded_video_frame(const AVFrame *frame)
+void AirPlayRuntime::output_decoded_video_frame(const AVFrame *frame,
+                                                double decode_ms)
 {
   if (!frame ||
       !airplay_is_valid_video_geometry(frame->width, frame->height)) {
     return;
   }
 
-  enum video_format obs_format = VIDEO_FORMAT_NONE;
-  if (!obs_format_for_avframe(frame, obs_format)) {
-    if (!logged_unsupported_video_format_) {
-      const char *format_name =
-          av_get_pix_fmt_name(static_cast<AVPixelFormat>(frame->format));
-      blog(LOG_WARNING,
-           "[obs-airplay-source] unsupported decoded video format %s",
-           format_name ? format_name : "unknown");
-      logged_unsupported_video_format_ = true;
+  bool presented = false;
+  std::string path_label;
+
+  if (frame->format == AV_PIX_FMT_D3D11 && presenter_ &&
+      settings_.gpu_zero_copy && presenter_->obs_supports_d3d11_zero_copy()) {
+    std::string zc_err;
+    if (presenter_->submit_d3d11_avframe(frame, &zc_err)) {
+      presented = true;
+      path_label = "D3D11VA Zero-Copy GPU";
+    } else {
+      if (!logged_zero_copy_fallback_) {
+        blog(LOG_WARNING,
+             "[obs-airplay-source] D3D11 zero-copy blit failed (%s); falling back to CPU transfer",
+             zc_err.c_str());
+        logged_zero_copy_fallback_ = true;
+      }
+      av_frame_unref(video_sw_frame_);
+      if (av_hwframe_transfer_data(video_sw_frame_, frame, 0) >= 0) {
+        av_frame_copy_props(video_sw_frame_, frame);
+        presented = presenter_->submit_cpu_avframe(video_sw_frame_);
+        path_label = "D3D11VA (CPU transfer fallback)";
+      }
+      av_frame_unref(video_sw_frame_);
     }
+  } else if (frame->format == AV_PIX_FMT_D3D11 && presenter_) {
+    av_frame_unref(video_sw_frame_);
+    if (av_hwframe_transfer_data(video_sw_frame_, frame, 0) >= 0) {
+      av_frame_copy_props(video_sw_frame_, frame);
+      presented = presenter_->submit_cpu_avframe(video_sw_frame_);
+      path_label = "D3D11VA (CPU transfer)";
+    }
+    av_frame_unref(video_sw_frame_);
+  } else if (presenter_) {
+    if (airplay_video_format_from_av_pixel_format(
+            static_cast<AVPixelFormat>(frame->format)) ==
+        AirPlayVideoFormat::Unsupported) {
+      if (!logged_unsupported_video_format_) {
+        const char *format_name =
+            av_get_pix_fmt_name(static_cast<AVPixelFormat>(frame->format));
+        blog(LOG_WARNING,
+             "[obs-airplay-source] unsupported decoded video format %s",
+             format_name ? format_name : "unknown");
+        logged_unsupported_video_format_ = true;
+      }
+      return;
+    }
+    presented = presenter_->submit_cpu_avframe(frame);
+    path_label = "Software H.264";
+  }
+
+  if (!presented) {
     return;
   }
 
-  obs_source_frame obs_frame = {};
-  obs_frame.format = obs_format;
-  obs_frame.width = static_cast<uint32_t>(frame->width);
-  obs_frame.height = static_cast<uint32_t>(frame->height);
-  obs_frame.timestamp = os_gettime_ns();
-  obs_frame.full_range = obs_range_for_avframe(frame) == VIDEO_RANGE_FULL;
-  video_format_get_parameters_for_format(
-      obs_colorspace_for_avframe(frame), obs_range_for_avframe(frame),
-      obs_frame.format, obs_frame.color_matrix, obs_frame.color_range_min,
-      obs_frame.color_range_max);
-
-  if (!copy_frame_to_contiguous_obs_buffer(frame, frame->width, frame->height,
-                                           obs_format, obs_frame,
-                                           video_buffer_storage_)) {
-    return;
-  }
-
-  obs_source_output_video(source_, &obs_frame);
   disconnected_frame_visible_ = false;
   width_ = static_cast<uint32_t>(frame->width);
   height_ = static_cast<uint32_t>(frame->height);
 
+  {
+    std::lock_guard<std::mutex> tlock(telemetry_mutex_);
+    telemetry_.state = "Streaming";
+    telemetry_.width = static_cast<uint32_t>(frame->width);
+    telemetry_.height = static_cast<uint32_t>(frame->height);
+    telemetry_.video_path = path_label;
+    update_fps_telemetry_locked(decode_ms);
+  }
+
   if (!logged_first_video_frame_) {
     const char *format_name =
         av_get_pix_fmt_name(static_cast<AVPixelFormat>(frame->format));
-    blog(LOG_INFO, "[obs-airplay-source] output video frame %ux%u %s",
+    blog(LOG_INFO, "[obs-airplay-source] output video frame %ux%u %s (%s)",
          static_cast<uint32_t>(frame->width),
          static_cast<uint32_t>(frame->height),
-         format_name ? format_name : "unknown");
+         format_name ? format_name : "unknown", path_label.c_str());
     logged_first_video_frame_ = true;
   }
 }
@@ -1049,8 +1167,7 @@ void AirPlayRuntime::load_sps_pps_cache()
         0x44, 0x00, 0x00, 0x03, 0x00, 0x04, 0x00, 0x00,
         0x03, 0x01, 0xe0, 0x3c, 0x60, 0xc6, 0x58,
         0x00, 0x00, 0x00, 0x01, 0x68, 0xeb, 0xe3, 0xcb,
-        0x22, 0xc0
-    };
+        0x22, 0xc0};
     cached_sps_pps_.assign(kDefaultIPhoneSpsPps,
                            kDefaultIPhoneSpsPps + sizeof(kDefaultIPhoneSpsPps));
     config_pending_ = true;
@@ -1062,8 +1179,8 @@ void AirPlayRuntime::load_sps_pps_cache()
 }
 
 bool AirPlayRuntime::output_encoded_h264_payload(const uint8_t *payload,
-                                                size_t payload_len,
-                                                uint64_t pts, int is_key)
+                                                 size_t payload_len,
+                                                 uint64_t pts, int is_key)
 {
   if (!payload || payload_len == 0) {
     return false;
@@ -1082,27 +1199,33 @@ bool AirPlayRuntime::output_encoded_h264_payload(const uint8_t *payload,
     load_sps_pps_cache();
   }
 
-  // AirPlay sends standalone SPS/PPS parameter sets before video frames.
-  // Feeding parameter sets alone to avcodec_send_packet returns AVERROR_INVALIDDATA.
-  // We extract and cache parameter sets so they can be prepended to keyframes.
   if (airplay_is_h264_parameter_set_only(payload, payload_len)) {
-    const std::vector<uint8_t> sps_pps = airplay_extract_sps_pps(payload, payload_len);
+    const std::vector<uint8_t> sps_pps =
+        airplay_extract_sps_pps(payload, payload_len);
     if (!sps_pps.empty()) {
       cached_sps_pps_ = sps_pps;
       config_pending_ = true;
       save_sps_pps_cache();
-      blog(LOG_INFO, "[obs-airplay-source] cached %zu bytes SPS/PPS parameter set", cached_sps_pps_.size());
+      {
+        std::lock_guard<std::mutex> tlock(telemetry_mutex_);
+        ++telemetry_.sps_pps_updates;
+      }
+      blog(LOG_INFO,
+           "[obs-airplay-source] cached %zu bytes SPS/PPS parameter set",
+           cached_sps_pps_.size());
     }
     return true;
   }
 
-  // If in-band SPS is present, extract only the parameter sets (excluding video slice data).
   if (airplay_h264_contains_sps(payload, payload_len)) {
-    const std::vector<uint8_t> sps_pps = airplay_extract_sps_pps(payload, payload_len);
+    const std::vector<uint8_t> sps_pps =
+        airplay_extract_sps_pps(payload, payload_len);
     if (!sps_pps.empty()) {
       cached_sps_pps_ = sps_pps;
       config_pending_ = false;
       save_sps_pps_cache();
+      std::lock_guard<std::mutex> tlock(telemetry_mutex_);
+      ++telemetry_.sps_pps_updates;
     }
   }
 
@@ -1123,11 +1246,16 @@ bool AirPlayRuntime::output_encoded_h264_payload(const uint8_t *payload,
     video_packet_->flags |= AV_PKT_FLAG_KEY;
   }
 
+  const auto decode_start = std::chrono::steady_clock::now();
+
   auto receive_frame = [&]() -> int {
-    const int receive_ret =
-        avcodec_receive_frame(video_decoder_, video_frame_);
+    const int receive_ret = avcodec_receive_frame(video_decoder_, video_frame_);
     if (receive_ret >= 0) {
-      output_decoded_video_frame(video_frame_);
+      const double decode_ms =
+          std::chrono::duration<double, std::milli>(
+              std::chrono::steady_clock::now() - decode_start)
+              .count();
+      output_decoded_video_frame(video_frame_, decode_ms);
       av_frame_unref(video_frame_);
     }
     return receive_ret;
@@ -1150,6 +1278,11 @@ bool AirPlayRuntime::output_encoded_h264_payload(const uint8_t *payload,
     if (ret == AVERROR_INVALIDDATA && video_decoder_) {
       avcodec_flush_buffers(video_decoder_);
       config_pending_ = true;
+      {
+        std::lock_guard<std::mutex> tlock(telemetry_mutex_);
+        ++telemetry_.decoder_reset_count;
+        telemetry_.last_recovery_reason = "H.264 flush on invalid data";
+      }
     }
     static uint64_t last_log_time = 0;
     const uint64_t now = os_gettime_ns();
@@ -1184,7 +1317,7 @@ void AirPlayRuntime::output_airplay_audio(const SFgAudioFrame *frame)
   }
 
   if (!airplay_is_valid_audio_frame(frame->sampleRate, frame->channels,
-                                   frame->bitsPerSample, frame->dataLen)) {
+                                    frame->bitsPerSample, frame->dataLen)) {
     if (!unsupported_audio_logged_.exchange(true)) {
       blog(LOG_WARNING,
            "[obs-airplay-source] unsupported or invalid audio format: %u Hz, %u channels, %u bits, %u bytes",
@@ -1207,14 +1340,14 @@ void AirPlayRuntime::output_airplay_audio(const SFgAudioFrame *frame)
   uint64_t total_frames = 0;
   {
     std::lock_guard<std::mutex> audio_lock(audio_mutex_);
-    const int64_t delta_ns = (next_audio_ts_ > 0)
-        ? (static_cast<int64_t>(next_audio_ts_) - static_cast<int64_t>(now_ns))
-        : 0;
+    const int64_t delta_ns =
+        (next_audio_ts_ > 0)
+            ? (static_cast<int64_t>(next_audio_ts_) -
+               static_cast<int64_t>(now_ns))
+            : 0;
 
-    // Smooth playback: advance continuously by frame duration.
-    // Only resync if uninitialized, or if audio timestamp drifted behind real-time
-    // by > 40ms (gap/silence in playback), or drifted ahead by > 80ms.
-    if (next_audio_ts_ == 0 || delta_ns < -40000000ll || delta_ns > 80000000ll) {
+    if (next_audio_ts_ == 0 || delta_ns < -40000000ll ||
+        delta_ns > 80000000ll) {
       next_audio_ts_ = now_ns;
     }
     audio_ts = next_audio_ts_;
@@ -1236,6 +1369,11 @@ void AirPlayRuntime::output_airplay_audio(const SFgAudioFrame *frame)
   audio.samples_per_sec = frame->sampleRate;
   audio.timestamp = audio_ts;
   obs_source_output_audio(source_, &audio);
+
+  {
+    std::lock_guard<std::mutex> tlock(telemetry_mutex_);
+    telemetry_.audio_frames = total_frames;
+  }
 
   if (!logged_first_audio_frame_.exchange(true)) {
     blog(LOG_INFO,
@@ -1277,6 +1415,13 @@ void AirPlayRuntime::connected(const char *remoteName,
     active_device_id_ = remoteDeviceId;
   }
   active_device_name_ = remoteName ? remoteName : "";
+  {
+    std::lock_guard<std::mutex> tlock(telemetry_mutex_);
+    telemetry_.state = "Connected";
+    telemetry_.device_label = active_device_name_.empty()
+                                  ? active_device_id_
+                                  : active_device_name_;
+  }
   blog(LOG_INFO, "[obs-airplay-source] connected: %s",
        active_device_name_.empty() ? "(unknown)" : active_device_name_.c_str());
 }
@@ -1309,6 +1454,14 @@ void AirPlayRuntime::disconnected(const char *remoteName,
       std::lock_guard<std::mutex> video_lock(video_mutex_);
       reset_h264_decoder();
       config_pending_ = true;
+    }
+    {
+      std::lock_guard<std::mutex> tlock(telemetry_mutex_);
+      telemetry_.state = "Listening";
+      telemetry_.device_label.clear();
+      telemetry_.fps = 0.0;
+      ++telemetry_.reconnect_count;
+      telemetry_.last_recovery_reason = "Client disconnected; ready for next session";
     }
     clear_video();
   }
@@ -1369,8 +1522,6 @@ void AirPlayRuntime::outputVideo(SFgVideoFrame *data, const char *,
 
   if (accepted) {
     std::lock_guard<std::mutex> video_lock(video_mutex_);
-    // When outputH264AccessUnit is active and decoding frames, do not output
-    // duplicate YUV frames from airplay2dll's secondary internal decoder.
     if (using_h264_access_units_ && !is_encoded_h264_frame(data)) {
       return;
     }
@@ -1410,9 +1561,6 @@ void AirPlayRuntime::videoSenderPausedChanged(bool paused, const char *,
 
   blog(LOG_INFO, "[obs-airplay-source] sender paused: %s",
        paused ? "true" : "false");
-  // Do NOT clear video here. Pauses happen momentarily during app switching and
-  // horizontal/vertical orientation changes; preserving the last frame prevents
-  // black flicker and sprite errors.
 }
 
 void AirPlayRuntime::videoPlay(char *url, double, double)
@@ -1434,8 +1582,7 @@ void AirPlayRuntime::videoGetPlayInfo(double *duration, double *position,
   }
 }
 
-void AirPlayRuntime::setVolume(float, const char *, const char *)
-{}
+void AirPlayRuntime::setVolume(float, const char *, const char *) {}
 
 bool AirPlayRuntime::approvePairingRequest(const char *remoteName,
                                            const char *remoteDeviceId,

@@ -1,0 +1,135 @@
+#include "iphone-tether.h"
+#include "stream-telemetry.h"
+
+#include <iostream>
+#include <string>
+
+namespace {
+
+bool require(bool cond, const char *msg) {
+  if (!cond) {
+    std::cerr << "FAIL: " << msg << "\n";
+    return false;
+  }
+  return true;
+}
+
+} // namespace
+
+int main() {
+  // 1. Apple USB VID/PID classification tests
+  uint16_t pid = 0;
+  bool is_ipad = false;
+  std::string short_serial;
+
+  if (!require(ClassifyAppleUsbInstanceId(
+                   "USB\\VID_05AC&PID_12A8\\00008110-001A2B3C4D5E6F7A", pid,
+                   is_ipad, short_serial) &&
+                   pid == 0x12A8 && !is_ipad && !short_serial.empty(),
+               "PID_12A8 must classify as iPhone with serial") ||
+      !require(ClassifyAppleUsbInstanceId(
+                   "USB\\VID_05AC&PID_12AB\\00008103-0011223344556677", pid,
+                   is_ipad, short_serial) &&
+                   pid == 0x12AB && is_ipad && !short_serial.empty(),
+               "PID_12AB must classify as iPad with serial") ||
+      !require(ClassifyAppleUsbInstanceId("USB\\VID_05AC&PID_12A0\\ABC1234567",
+                                          pid, is_ipad, short_serial) &&
+                   pid == 0x12A0 && !is_ipad,
+               "PID_12A0 must classify as iPhone") ||
+      !require(!ClassifyAppleUsbInstanceId("USB\\VID_046D&PID_C52B\\LOGITECH",
+                                           pid, is_ipad, short_serial),
+               "non-Apple VID must be rejected")) {
+    return 1;
+  }
+
+  // 2. JSON string escaping & unescaping roundtrip (USB paths with backslashes)
+  const std::string raw_path =
+      "USB\\VID_05AC&PID_12A8\\00008110-\"quoted\"\tline1\nline2";
+  const std::string escaped = EscapeJsonString(raw_path);
+  const std::string roundtrip = UnescapeJsonString(escaped);
+  if (!require(escaped.find("\\\\") != std::string::npos,
+               "backslashes must be escaped in JSON") ||
+      !require(roundtrip == raw_path,
+               "EscapeJsonString/UnescapeJsonString must roundtrip exactly")) {
+    return 1;
+  }
+
+  // 3. AppleUsbDeviceInfo display label formatting
+  AppleUsbDeviceInfo dev;
+  dev.instance_id = "USB\\VID_05AC&PID_12A8\\00008110-001A2B3C4D5E6F7A";
+  dev.friendly_name = "Apple iPhone";
+  dev.short_serial = "4D5E6F7A";
+  dev.pid = 0x12A8;
+  const std::string label = dev.display_label();
+  if (!require(label.find("Apple iPhone") != std::string::npos &&
+                   label.find("PID_12A8") != std::string::npos &&
+                   label.find("4D5E6F7A") != std::string::npos,
+               "display_label must include device name, PID, and short serial")) {
+    return 1;
+  }
+
+  AppleUsbDeviceInfo ipad_dev;
+  ipad_dev.instance_id = "USB\\VID_05AC&PID_12AB\\00008103-0011223344556677";
+  ipad_dev.friendly_name = "Apple iPad";
+  ipad_dev.short_serial = "44556677";
+  ipad_dev.pid = 0x12AB;
+  if (!require(ipad_dev.display_label().find("PID_12AB") != std::string::npos &&
+                   ipad_dev.display_label().find("Apple iPad") !=
+                       std::string::npos,
+               "iPad display_label must include Apple iPad and PID_12AB")) {
+    return 1;
+  }
+
+  // 4. Read-only device enumeration smoke test (safe when zero Apple devices attached)
+  const auto devices = IPhoneTetherManager::EnumerateAppleDevices();
+  std::cout << "Read-only Apple USB enumeration found " << devices.size()
+            << " device(s).\n";
+
+  // 5. Settings schema version & telemetry formatting tests
+  if (!require(kToolkitSettingsSchemaVersion == 1,
+               "v1.0.0 settings schema version must equal 1")) {
+    return 1;
+  }
+
+  StreamTelemetrySnapshot idle;
+  const std::string idle_text = format_stream_telemetry_summary(idle);
+  if (!require(idle_text.find("Idle") != std::string::npos,
+               "idle telemetry must report Idle")) {
+    return 1;
+  }
+
+  StreamTelemetrySnapshot live;
+  live.state = "Streaming";
+  live.device_label = "Pixel 9 Pro";
+  live.video_path = "D3D11 Zero-Copy GPU";
+  live.codec = "h264";
+  live.bind_interface = "Ethernet (192.168.1.50)";
+  live.width = 2560;
+  live.height = 1440;
+  live.fps = 60.0;
+  live.decode_avg_ms = 1.4;
+  live.decode_max_ms = 3.2;
+  live.pts_drift_ms = -0.5;
+  live.frames_rendered = 3600;
+  live.reconnect_count = 1;
+  live.decoder_reset_count = 2;
+  live.last_recovery_reason = "Orientation/session reset";
+
+  const std::string live_text = format_stream_telemetry_summary(live);
+  std::cout << "Formatted telemetry: " << live_text << "\n";
+  if (!require(live_text.find("Streaming") != std::string::npos &&
+                   live_text.find("2560x1440") != std::string::npos &&
+                   live_text.find("D3D11 Zero-Copy GPU") !=
+                       std::string::npos &&
+                   live_text.find("Ethernet (192.168.1.50)") !=
+                       std::string::npos &&
+                   live_text.find("Orientation/session reset") !=
+                       std::string::npos,
+               "live telemetry summary missing expected fields")) {
+    return 1;
+  }
+
+  std::cout << "PASS: Tether protocol, Apple USB classification & schema "
+               "telemetry verified.\n";
+  return 0;
+}

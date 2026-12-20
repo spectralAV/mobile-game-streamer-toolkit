@@ -1,10 +1,11 @@
 #pragma once
 
 #include "iphone-tether.h"
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <string>
-#include <atomic>
+#include <vector>
 
 class IPhoneTetherClient {
 public:
@@ -16,7 +17,13 @@ public:
   IPhoneTetherClient(const IPhoneTetherClient &) = delete;
   IPhoneTetherClient &operator=(const IPhoneTetherClient &) = delete;
 
-  // Requests reverse tethering to start asynchronously or synchronously
+  // Read-only enumeration of connected Apple USB devices without spawning helper
+  static std::vector<AppleUsbDeviceInfo> EnumerateAppleDevices();
+
+  // Requests reverse tethering to start for a specific Apple USB instance ID
+  // (empty string = auto-select first connected iPhone/iPad).
+  bool StartTethering(const std::string &target_device_id,
+                      std::string &error_msg);
   bool StartTethering(std::string &error_msg);
 
   // Requests reverse tethering to stop and restore Windows defaults
@@ -32,7 +39,8 @@ public:
 
 private:
   bool EnsureConnected(bool allow_launch, std::string &error_msg);
-  bool SendPipeCommand(const std::string &cmd, bool allow_launch, std::string &response, std::string &error_msg);
+  bool SendPipeCommand(const std::string &cmd, bool allow_launch,
+                       std::string &response, std::string &error_msg);
   bool LaunchHelperElevated();
 
   std::mutex mutex_;

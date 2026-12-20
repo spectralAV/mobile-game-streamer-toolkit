@@ -69,28 +69,36 @@ target_sources(
   ${CMAKE_PROJECT_NAME}
   PRIVATE
     src/plugin-main.cpp
+    src/airplay-dnssd.cpp
     src/airplay-h264.cpp
     src/airplay-log-filter.cpp
     src/airplay-runtime.cpp
     src/airplay-source.cpp
     src/airplay-video-format.cpp
+    src/d3d11-zero-copy.cpp
+    src/obs-video-presenter.cpp
     src/scrcpy-command.cpp
     src/scrcpy-disconnected-frame.cpp
     src/scrcpy-low-latency.cpp
     src/scrcpy-runtime.cpp
     src/scrcpy-settings.cpp
     src/scrcpy-source.cpp
+    src/stream-telemetry.cpp
+    src/airplay-dnssd.h
     src/airplay-h264.h
     src/airplay-log-filter.h
     src/airplay-runtime.h
     src/airplay-source.h
     src/airplay-video-format.h
+    src/d3d11-zero-copy.h
+    src/obs-video-presenter.h
     src/scrcpy-command.h
     src/scrcpy-disconnected-frame.h
     src/scrcpy-low-latency.h
     src/scrcpy-runtime.h
     src/scrcpy-settings.h
     src/scrcpy-source.h
+    src/stream-telemetry.h
     src/iphone-tether.h
     src/iphone-tether.cpp
     src/iphone-tether-client.h
@@ -111,6 +119,8 @@ target_link_libraries(
     "${AVCODEC_LIB}"
     "${AVUTIL_LIB}"
     "${SWRESAMPLE_LIB}"
+    d3d11
+    dxgi
     Ws2_32
     iphlpapi
     cfgmgr32
@@ -123,11 +133,18 @@ target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE NOMINMAX WIN32_LEAN_AND
 
 set_target_properties_plugin(${CMAKE_PROJECT_NAME} PROPERTIES OUTPUT_NAME ${_name})
 
+string(TIMESTAMP CURRENT_YEAR "%Y")
+configure_file(
+  cmake/windows/resources/helper-resource.rc.in
+  "${CMAKE_CURRENT_BINARY_DIR}/obs-airplay-tether-helper.rc"
+)
+
 add_executable(
   obs-airplay-tether-helper
   src/iphone-tether-helper.cpp
   src/iphone-tether.cpp
   src/iphone-tether.h
+  "${CMAKE_CURRENT_BINARY_DIR}/obs-airplay-tether-helper.rc"
 )
 target_include_directories(
   obs-airplay-tether-helper
@@ -208,4 +225,129 @@ if(BUILD_TESTING)
   )
   target_include_directories(airplay-h264-test PRIVATE src)
   add_test(NAME airplay-h264-test COMMAND airplay-h264-test)
+
+  cmake_path(GET FFMPEG_INCLUDE_DIR PARENT_PATH FFMPEG_ROOT_DIR)
+  set(FFMPEG_BIN_DIR "${FFMPEG_ROOT_DIR}/bin")
+
+  add_executable(
+    d3d11-zero-copy-test
+    tests/d3d11-zero-copy-test.cpp
+    src/d3d11-zero-copy.cpp
+  )
+  target_include_directories(
+    d3d11-zero-copy-test
+    PRIVATE
+      "${FFMPEG_INCLUDE_DIR}"
+      src
+  )
+  target_link_libraries(
+    d3d11-zero-copy-test
+    PRIVATE
+      "${AVUTIL_LIB}"
+      d3d11
+      dxgi
+  )
+  target_compile_definitions(d3d11-zero-copy-test PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+  add_test(NAME d3d11-zero-copy-test COMMAND d3d11-zero-copy-test)
+  if(EXISTS "${FFMPEG_BIN_DIR}")
+    set_tests_properties(
+      d3d11-zero-copy-test
+      PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${FFMPEG_BIN_DIR}"
+    )
+  endif()
+
+  add_executable(
+    scrcpy-loopback-integration-test
+    tests/scrcpy-loopback-integration-test.cpp
+    src/scrcpy-command.cpp
+    src/scrcpy-low-latency.cpp
+  )
+  target_include_directories(
+    scrcpy-loopback-integration-test
+    PRIVATE
+      "${FFMPEG_INCLUDE_DIR}"
+      src
+  )
+  target_link_libraries(
+    scrcpy-loopback-integration-test
+    PRIVATE
+      "${AVCODEC_LIB}"
+      "${AVUTIL_LIB}"
+      Ws2_32
+  )
+  target_compile_definitions(scrcpy-loopback-integration-test PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+  add_test(NAME scrcpy-loopback-integration-test COMMAND scrcpy-loopback-integration-test)
+  if(EXISTS "${FFMPEG_BIN_DIR}")
+    set_tests_properties(
+      scrcpy-loopback-integration-test
+      PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${FFMPEG_BIN_DIR}"
+    )
+  endif()
+
+  add_executable(
+    airplay-replay-integration-test
+    tests/airplay-replay-integration-test.cpp
+    src/airplay-dnssd.cpp
+    src/airplay-h264.cpp
+    src/airplay-video-format.cpp
+  )
+  target_include_directories(
+    airplay-replay-integration-test
+    PRIVATE
+      "${FFMPEG_INCLUDE_DIR}"
+      src
+  )
+  target_link_libraries(
+    airplay-replay-integration-test
+    PRIVATE
+      "${AVCODEC_LIB}"
+      "${AVUTIL_LIB}"
+      iphlpapi
+      Ws2_32
+  )
+  target_compile_definitions(airplay-replay-integration-test PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+  add_test(NAME airplay-replay-integration-test COMMAND airplay-replay-integration-test)
+  if(EXISTS "${FFMPEG_BIN_DIR}")
+    set_tests_properties(
+      airplay-replay-integration-test
+      PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${FFMPEG_BIN_DIR}"
+    )
+  endif()
+
+  add_executable(
+    tether-protocol-and-schema-test
+    tests/tether-protocol-and-schema-test.cpp
+    src/iphone-tether.cpp
+    src/stream-telemetry.cpp
+  )
+  target_include_directories(
+    tether-protocol-and-schema-test
+    PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}/vendor/libusb-win32/include"
+      src
+  )
+  target_link_libraries(
+    tether-protocol-and-schema-test
+    PRIVATE
+      iphlpapi
+      cfgmgr32
+      advapi32
+      ole32
+      oleaut32
+      Ws2_32
+  )
+  target_compile_definitions(tether-protocol-and-schema-test PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+  add_test(NAME tether-protocol-and-schema-test COMMAND tether-protocol-and-schema-test)
+
+  add_executable(
+    locale-completeness-test
+    tests/locale-completeness-test.cpp
+  )
+  add_test(
+    NAME locale-completeness-test
+    COMMAND
+      locale-completeness-test
+      "${CMAKE_CURRENT_SOURCE_DIR}/data/locale"
+      "${CMAKE_CURRENT_SOURCE_DIR}/src"
+  )
 endif()

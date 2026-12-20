@@ -61,9 +61,26 @@ jobs:
         shell: pwsh
         run: .\scripts\configure-build.ps1 -Build -Configuration RelWithDebInfo
 
-      - name: Run CTest unit test suite
+      - name: Run CTest integration & unit test suite
         shell: pwsh
         run: ctest --test-dir build -C RelWithDebInfo --output-on-failure
+
+      - name: Authenticode sign binaries (when release signing secrets are configured)
+        env:
+          CODESIGN_PFX_BASE64: ${{ secrets.CODESIGN_PFX_BASE64 }}
+          CODESIGN_PFX_PASSWORD: ${{ secrets.CODESIGN_PFX_PASSWORD }}
+        shell: pwsh
+        run: |
+          if (-not [string]::IsNullOrWhiteSpace($env:CODESIGN_PFX_BASE64)) {
+            Write-Host "Signing release binaries via scripts\sign-artifacts.ps1..."
+            .\scripts\sign-artifacts.ps1 -Files @(
+              "build\RelWithDebInfo\obs-scrcpy-source.dll",
+              "build\RelWithDebInfo\obs-airplay-tether-helper.exe",
+              "installer\setup-prerequisites.ps1"
+            )
+          } else {
+            Write-Host "CODESIGN_PFX_BASE64 not configured; packaging unsigned binaries."
+          }
 
       - name: Stage OCI package payload
         shell: pwsh

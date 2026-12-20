@@ -1,13 +1,16 @@
 #pragma once
 
-#include "scrcpy-settings.h"
+#include "obs-video-presenter.h"
 #include "scrcpy-low-latency.h"
+#include "scrcpy-settings.h"
+#include "stream-telemetry.h"
 
 #include <obs.h>
 
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -23,11 +26,16 @@ public:
   ScrcpyRuntime(const ScrcpyRuntime &) = delete;
   ScrcpyRuntime &operator=(const ScrcpyRuntime &) = delete;
 
+  void initialize_obs_graphics();
+  void destroy_obs_resources();
+  void render(gs_effect_t *effect);
+
   void start(const ScrcpySettings &settings);
   void stop();
 
   uint32_t width() const;
   uint32_t height() const;
+  StreamTelemetrySnapshot telemetry_snapshot() const;
 
 private:
   void run();
@@ -42,12 +50,17 @@ private:
   bool accept_streams();
   void video_loop();
   void audio_loop();
+  bool should_capture_bridge_frame() const;
   void queue_bridge_frame(const AVFrame *frame);
   void bridge_loop();
   void output_disconnected_frame();
 
   obs_source_t *source_ = nullptr;
   ScrcpySettings settings_;
+  std::unique_ptr<ObsVideoPresenter> presenter_;
+
+  mutable std::mutex telemetry_mutex_;
+  StreamTelemetrySnapshot telemetry_;
 
   std::atomic<bool> stopping_{false};
   std::atomic<bool> video_stream_ended_{false};
@@ -79,5 +92,7 @@ private:
   std::atomic<uint64_t> latest_video_pts_us_{0};
   std::atomic<uint64_t> latest_presented_video_pts_us_{0};
   std::atomic<uint64_t> first_video_frame_at_ns_{0};
+  std::atomic<bool> has_clock_offset_{false};
+  std::atomic<int64_t> session_clock_offset_ns_{0};
   std::atomic<bool> disconnected_frame_visible_{false};
 };

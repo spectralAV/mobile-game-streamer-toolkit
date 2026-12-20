@@ -2,7 +2,7 @@
 ; High-performance native Android scrcpy & Apple AirPlay input sources for OBS Studio
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.3.9"
+  #define MyAppVersion "1.0.0"
 #endif
 
 #ifndef MyAppName
@@ -66,11 +66,18 @@ PrivilegesRequired=admin
 PrivilegesRequiredOverridesAllowed=dialog commandline
 WizardStyle=modern
 DisableWelcomePage=no
+ShowLanguageDialog=auto
 CloseApplications=no
 InfoAfterFile=install-instructions.txt
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
+Name: "spanish"; MessagesFile: "compiler:Languages\Spanish.isl"
+Name: "brazilianportuguese"; MessagesFile: "compiler:Languages\BrazilianPortuguese.isl"
+Name: "german"; MessagesFile: "compiler:Languages\German.isl"
+Name: "french"; MessagesFile: "compiler:Languages\French.isl"
+Name: "japanese"; MessagesFile: "compiler:Languages\Japanese.isl"
+Name: "korean"; MessagesFile: "compiler:Languages\Korean.isl"
 
 [Types]
 Name: "full"; Description: "Full Out-of-the-Box Installation (Recommended - Plugin, scrcpy 4.1, AirPlay, Bonjour, Apple USB Drivers & Firewall Rules)"
@@ -78,7 +85,7 @@ Name: "compact"; Description: "Android Only Installation (Plugin + scrcpy 4.1 ru
 Name: "custom"; Description: "Custom Installation"; Flags: iscustom
 
 [Components]
-Name: "core"; Description: "OBS scrcpy Source Plugin (Core + FFmpeg D3D11VA runtime)"; Types: full compact custom; Flags: fixed
+Name: "core"; Description: "OBS scrcpy Source Plugin (Core + FFmpeg D3D11VA & Zero-Copy GPU runtime + 10 locales)"; Types: full compact custom; Flags: fixed
 Name: "scrcpy"; Description: "scrcpy 4.1 Runtime & ADB Tools (Installs to Program Files\scrcpy\4.1)"; Types: full compact custom
 Name: "airplay"; Description: "Apple AirPlay Receiver & iPhone / iPad USB Reverse Tethering Runtime (iOS/iPadOS/macOS)"; Types: full custom
 Name: "airplay\bonjour"; Description: "Apple Bonjour Service v3.1 (Required for AirPlay device discovery)"; Types: full custom

@@ -1,5 +1,6 @@
 #include "scrcpy-runtime.h"
 
+#include "d3d11-zero-copy.h"
 #include "scrcpy-command.h"
 #include "scrcpy-disconnected-frame.h"
 #include "scrcpy-low-latency.h"
@@ -387,42 +388,6 @@ const AVCodec *find_video_decoder(uint32_t codec_id) {
   return avcodec_find_decoder(av_codec_for_scrcpy_id(codec_id));
 }
 
-enum video_colorspace obs_colorspace_for_frame(const AVFrame *frame) {
-  switch (frame->colorspace) {
-  case AVCOL_SPC_BT470BG:
-  case AVCOL_SPC_SMPTE170M:
-  case AVCOL_SPC_SMPTE240M:
-    return VIDEO_CS_601;
-  case AVCOL_SPC_BT709:
-    return VIDEO_CS_709;
-  default:
-    return frame->height >= 720 ? VIDEO_CS_709 : VIDEO_CS_601;
-  }
-}
-
-enum video_range_type obs_range_for_frame(const AVFrame *frame) {
-  return frame->color_range == AVCOL_RANGE_JPEG ? VIDEO_RANGE_FULL
-                                                : VIDEO_RANGE_PARTIAL;
-}
-
-bool obs_format_for_frame(const AVFrame *frame, enum video_format &format) {
-  switch (frame->format) {
-  case AV_PIX_FMT_YUV420P:
-    format = VIDEO_FORMAT_I420;
-    return true;
-  case AV_PIX_FMT_NV12:
-    format = VIDEO_FORMAT_NV12;
-    return true;
-  default:
-    return false;
-  }
-}
-
-bool frame_uses_three_planes(const AVFrame *frame) {
-  return frame->format == AV_PIX_FMT_YUV420P ||
-         frame->format == AV_PIX_FMT_YUV420P10LE;
-}
-
 bool is_valid_frame_geometry(int width, int height) {
   if (width <= 0 || height <= 0) {
     return false;
@@ -433,176 +398,6 @@ bool is_valid_frame_geometry(int width, int height) {
   const uint64_t pixels =
       static_cast<uint64_t>(width) * static_cast<uint64_t>(height);
   return pixels > 0 && pixels <= kMaxFramePixelCount;
-}
-
-bool has_valid_planes(const AVFrame *frame, bool three_planes) {
-  if (!frame) {
-    return false;
-  }
-  if (!frame->data[0] || frame->linesize[0] <= 0) {
-    return false;
-  }
-  if (!frame->data[1] || frame->linesize[1] <= 0) {
-    return false;
-  }
-  if (three_planes && (!frame->data[2] || frame->linesize[2] <= 0)) {
-    return false;
-  }
-  return true;
-}
-
-bool buffer_contains_span(const AVBufferRef *buffer, const uint8_t *data,
-                          size_t size) {
-  if (!buffer || !buffer->data || !data) {
-    return false;
-  }
-
-  const uintptr_t buffer_begin = reinterpret_cast<uintptr_t>(buffer->data);
-  const uintptr_t data_begin = reinterpret_cast<uintptr_t>(data);
-  if (data_begin < buffer_begin) {
-    return false;
-  }
-
-  const uintptr_t offset = data_begin - buffer_begin;
-  return offset <= buffer->size && size <= buffer->size - offset;
-}
-
-bool frame_contains_span(const AVFrame *frame, const uint8_t *data,
-                         size_t size) {
-  if (!frame || !data) {
-    return false;
-  }
-
-  for (int i = 0; i < AV_NUM_DATA_POINTERS; ++i) {
-    if (buffer_contains_span(frame->buf[i], data, size)) {
-      return true;
-    }
-  }
-  for (int i = 0; i < frame->nb_extended_buf; ++i) {
-    if (buffer_contains_span(frame->extended_buf[i], data, size)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-bool has_readable_plane(const AVFrame *frame, int plane, size_t row_bytes,
-                        int rows) {
-  if (!frame || plane < 0 || plane >= AV_NUM_DATA_POINTERS || rows <= 0 ||
-      row_bytes == 0 || !frame->data[plane] || frame->linesize[plane] <= 0 ||
-      static_cast<size_t>(frame->linesize[plane]) < row_bytes) {
-    return false;
-  }
-
-  const size_t stride = static_cast<size_t>(frame->linesize[plane]);
-  const size_t row_count = static_cast<size_t>(rows);
-  if (row_count - 1 > (SIZE_MAX - row_bytes) / stride) {
-    return false;
-  }
-  const size_t readable_size = (row_count - 1) * stride + row_bytes;
-  return frame_contains_span(frame, frame->data[plane], readable_size);
-}
-
-bool has_readable_8bit_layout(const AVFrame *frame, enum video_format format,
-                              int width, int height) {
-  if (!frame || width <= 0 || height <= 0) {
-    return false;
-  }
-
-  const int chroma_width = (width + 1) / 2;
-  const int chroma_height = (height + 1) / 2;
-
-  if (format == VIDEO_FORMAT_I420) {
-    return frame->format == AV_PIX_FMT_YUV420P &&
-           has_readable_plane(frame, 0, static_cast<size_t>(width), height) &&
-           has_readable_plane(frame, 1, static_cast<size_t>(chroma_width),
-                              chroma_height) &&
-           has_readable_plane(frame, 2, static_cast<size_t>(chroma_width),
-                              chroma_height);
-  }
-
-  if (format == VIDEO_FORMAT_NV12) {
-    const size_t chroma_row_bytes = static_cast<size_t>(chroma_width) * 2;
-    return frame->format == AV_PIX_FMT_NV12 &&
-           has_readable_plane(frame, 0, static_cast<size_t>(width), height) &&
-           has_readable_plane(frame, 1, chroma_row_bytes, chroma_height);
-  }
-
-  return false;
-}
-
-bool copy_frame_to_contiguous_obs_buffer(const AVFrame *frame, int width,
-                                         int height, enum video_format format,
-                                         obs_source_frame &obs_frame) {
-  if (!frame || !has_readable_8bit_layout(frame, format, width, height)) {
-    return false;
-  }
-
-  const int chroma_width = (width + 1) / 2;
-  const int chroma_height = (height + 1) / 2;
-  const size_t y_size =
-      static_cast<size_t>(width) * static_cast<size_t>(height);
-  static thread_local std::vector<uint8_t> storage;
-
-  if (format == VIDEO_FORMAT_I420) {
-    const size_t uv_size =
-        static_cast<size_t>(chroma_width) * static_cast<size_t>(chroma_height);
-    storage.resize(y_size + uv_size * 2);
-    uint8_t *const y = storage.data();
-    uint8_t *const u = y + y_size;
-    uint8_t *const v = u + uv_size;
-
-    for (int row = 0; row < height; ++row) {
-      memcpy(y + static_cast<size_t>(row) * width,
-             frame->data[0] + static_cast<size_t>(row) * frame->linesize[0],
-             width);
-    }
-    for (int row = 0; row < chroma_height; ++row) {
-      memcpy(u + static_cast<size_t>(row) * chroma_width,
-             frame->data[1] + static_cast<size_t>(row) * frame->linesize[1],
-             chroma_width);
-      memcpy(v + static_cast<size_t>(row) * chroma_width,
-             frame->data[2] + static_cast<size_t>(row) * frame->linesize[2],
-             chroma_width);
-    }
-
-    obs_frame.data[0] = y;
-    obs_frame.data[1] = u;
-    obs_frame.data[2] = v;
-    obs_frame.linesize[0] = static_cast<uint32_t>(width);
-    obs_frame.linesize[1] = static_cast<uint32_t>(chroma_width);
-    obs_frame.linesize[2] = static_cast<uint32_t>(chroma_width);
-    return true;
-  }
-
-  if (format == VIDEO_FORMAT_NV12) {
-    const size_t uv_stride = static_cast<size_t>(chroma_width) * 2;
-    const size_t uv_size = uv_stride * static_cast<size_t>(chroma_height);
-    storage.resize(y_size + uv_size);
-    uint8_t *const y = storage.data();
-    uint8_t *const uv = y + y_size;
-
-    for (int row = 0; row < height; ++row) {
-      memcpy(y + static_cast<size_t>(row) * width,
-             frame->data[0] + static_cast<size_t>(row) * frame->linesize[0],
-             width);
-    }
-    for (int row = 0; row < chroma_height; ++row) {
-      memcpy(uv + static_cast<size_t>(row) * uv_stride,
-             frame->data[1] + static_cast<size_t>(row) * frame->linesize[1],
-             uv_stride);
-    }
-
-    obs_frame.data[0] = y;
-    obs_frame.data[1] = uv;
-    obs_frame.linesize[0] = static_cast<uint32_t>(width);
-    obs_frame.linesize[1] = static_cast<uint32_t>(uv_stride);
-    obs_frame.data[2] = nullptr;
-    obs_frame.linesize[2] = 0;
-    return true;
-  }
-
-  return false;
 }
 
 void log_dropped_frame(const char *reason, const AVFrame *frame) {
@@ -618,150 +413,6 @@ void log_dropped_frame(const char *reason, const AVFrame *frame) {
          "format=%s",
          reason, width, height, format_name ? format_name : "unknown");
   }
-}
-
-void fill_obs_frame_metadata(obs_source_frame &obs_frame, const AVFrame *frame,
-                             enum video_format format, uint64_t timestamp_ns) {
-  obs_frame.format = format;
-  obs_frame.width = static_cast<uint32_t>(frame->width);
-  obs_frame.height = static_cast<uint32_t>(frame->height);
-  obs_frame.timestamp = timestamp_ns;
-  obs_frame.full_range = obs_range_for_frame(frame) == VIDEO_RANGE_FULL;
-  video_format_get_parameters_for_format(
-      obs_colorspace_for_frame(frame), obs_range_for_frame(frame),
-      obs_frame.format, obs_frame.color_matrix, obs_frame.color_range_min,
-      obs_frame.color_range_max);
-}
-
-bool output_direct_obs_frame(obs_source_t *source, const AVFrame *frame,
-                             enum video_format format, uint64_t timestamp_ns) {
-  if (!frame) {
-    return false;
-  }
-  if (!is_valid_frame_geometry(frame->width, frame->height) ||
-      !has_valid_planes(frame, frame_uses_three_planes(frame))) {
-    log_dropped_frame("invalid dimensions or planes", frame);
-    return false;
-  }
-
-  obs_source_frame obs_frame = {};
-  fill_obs_frame_metadata(obs_frame, frame, format, timestamp_ns);
-  if (!copy_frame_to_contiguous_obs_buffer(frame, frame->width, frame->height,
-                                           format, obs_frame)) {
-    log_dropped_frame("invalid or truncated direct-output plane layout", frame);
-    return false;
-  }
-  obs_source_output_video(source, &obs_frame);
-  return true;
-}
-
-bool output_downsampled_10bit_frame(obs_source_t *source, const AVFrame *frame,
-                                    uint64_t timestamp_ns) {
-  if (!frame) {
-    return false;
-  }
-  if (frame->format != AV_PIX_FMT_YUV420P10LE &&
-      frame->format != AV_PIX_FMT_P010LE) {
-    return false;
-  }
-
-  const int width = frame->width;
-  const int height = frame->height;
-  const int chroma_width = (width + 1) / 2;
-  const int chroma_height = (height + 1) / 2;
-  const bool readable_layout =
-      frame->format == AV_PIX_FMT_P010LE
-          ? has_readable_plane(frame, 0, static_cast<size_t>(width) * 2,
-                               height) &&
-                has_readable_plane(frame, 1,
-                                   static_cast<size_t>(chroma_width) * 4,
-                                   chroma_height)
-          : has_readable_plane(frame, 0, static_cast<size_t>(width) * 2,
-                               height) &&
-                has_readable_plane(frame, 1,
-                                   static_cast<size_t>(chroma_width) * 2,
-                                   chroma_height) &&
-                has_readable_plane(frame, 2,
-                                   static_cast<size_t>(chroma_width) * 2,
-                                   chroma_height);
-  if (!is_valid_frame_geometry(width, height) || !readable_layout) {
-    log_dropped_frame("10-bit conversion guard failed", frame);
-    return false;
-  }
-
-  const uint64_t y_pixels = static_cast<uint64_t>(width) * height;
-  const uint64_t chroma_pixels =
-      static_cast<uint64_t>(chroma_width) * chroma_height;
-  if (chroma_pixels == 0 || y_pixels > kMaxFramePixelCount ||
-      chroma_pixels > kMaxFramePixelCount) {
-    log_dropped_frame("10-bit conversion guard failed", frame);
-    return false;
-  }
-  static thread_local std::vector<uint8_t> y;
-  static thread_local std::vector<uint8_t> u;
-  static thread_local std::vector<uint8_t> v;
-  y.resize(static_cast<size_t>(width) * height);
-  u.resize(static_cast<size_t>(chroma_width) * chroma_height);
-  v.resize(static_cast<size_t>(chroma_width) * chroma_height);
-
-  for (int row = 0; row < height; ++row) {
-    const uint8_t *src = frame->data[0] + row * frame->linesize[0];
-    const uint16_t *samples = reinterpret_cast<const uint16_t *>(src);
-    uint8_t *dst = y.data() + static_cast<size_t>(row) * width;
-    for (int col = 0; col < width; ++col) {
-      const uint16_t sample = samples[col];
-      dst[col] = frame->format == AV_PIX_FMT_P010LE
-                     ? static_cast<uint8_t>(sample >> 8)
-                     : static_cast<uint8_t>(std::min<int>(255, sample >> 2));
-    }
-  }
-
-  for (int row = 0; row < chroma_height; ++row) {
-    uint8_t *u_dst = u.data() + static_cast<size_t>(row) * chroma_width;
-    uint8_t *v_dst = v.data() + static_cast<size_t>(row) * chroma_width;
-    if (frame->format == AV_PIX_FMT_P010LE) {
-      const uint8_t *src = frame->data[1] + row * frame->linesize[1];
-      const uint16_t *samples = reinterpret_cast<const uint16_t *>(src);
-      for (int col = 0; col < chroma_width; ++col) {
-        u_dst[col] = static_cast<uint8_t>(samples[col * 2] >> 8);
-        v_dst[col] = static_cast<uint8_t>(samples[col * 2 + 1] >> 8);
-      }
-    } else {
-      const uint8_t *u_src = frame->data[1] + row * frame->linesize[1];
-      const uint8_t *v_src = frame->data[2] + row * frame->linesize[2];
-      const uint16_t *u_samples = reinterpret_cast<const uint16_t *>(u_src);
-      const uint16_t *v_samples = reinterpret_cast<const uint16_t *>(v_src);
-      for (int col = 0; col < chroma_width; ++col) {
-        u_dst[col] =
-            static_cast<uint8_t>(std::min<int>(255, u_samples[col] >> 2));
-        v_dst[col] =
-            static_cast<uint8_t>(std::min<int>(255, v_samples[col] >> 2));
-      }
-    }
-  }
-
-  obs_source_frame obs_frame = {};
-  fill_obs_frame_metadata(obs_frame, frame, VIDEO_FORMAT_I420, timestamp_ns);
-  obs_frame.data[0] = y.data();
-  obs_frame.data[1] = u.data();
-  obs_frame.data[2] = v.data();
-  obs_frame.linesize[0] = static_cast<uint32_t>(width);
-  obs_frame.linesize[1] = static_cast<uint32_t>(chroma_width);
-  obs_frame.linesize[2] = static_cast<uint32_t>(chroma_width);
-  obs_source_output_video(source, &obs_frame);
-  return true;
-}
-
-bool output_obs_video_frame(obs_source_t *source, const AVFrame *frame,
-                            uint64_t timestamp_ns) {
-  if (!frame) {
-    return false;
-  }
-  enum video_format obs_format = VIDEO_FORMAT_NONE;
-  if (obs_format_for_frame(frame, obs_format)) {
-    return output_direct_obs_frame(source, frame, obs_format, timestamp_ns);
-  }
-  return output_downsampled_10bit_frame(source, frame, timestamp_ns);
 }
 
 uint8_t read_luma8(const AVFrame *frame, int x, int y) {
@@ -850,21 +501,40 @@ void configure_software_decoder(AVCodecContext *ctx, uint32_t width,
 }
 
 bool configure_d3d11va_decoder(AVCodecContext *ctx, const AVCodec *codec,
-                               AVPixelFormat &hardware_format) {
+                               const LUID *obs_luid, bool has_obs_luid,
+                               bool prefer_gpu_zero_copy,
+                               AVPixelFormat &hardware_format,
+                               std::string &adapter_name_out) {
   hardware_format = hardware_pixel_format(codec, AV_HWDEVICE_TYPE_D3D11VA);
   if (hardware_format == AV_PIX_FMT_NONE) {
     return false;
   }
 
-  const int ret = av_hwdevice_ctx_create(
-      &ctx->hw_device_ctx, AV_HWDEVICE_TYPE_D3D11VA, nullptr, nullptr, 0);
-  if (ret < 0) {
-    blog(LOG_WARNING,
-         "[obs-scrcpy-source] D3D11VA device unavailable, using software "
-         "decode: %s",
-         av_error(ret).c_str());
-    hardware_format = AV_PIX_FMT_NONE;
-    return false;
+  bool created = false;
+  if (prefer_gpu_zero_copy) {
+    std::string d3d_err;
+    created = d3d11_create_hwdevice_for_luid(obs_luid, has_obs_luid, false,
+                                             &ctx->hw_device_ctx,
+                                             &adapter_name_out, &d3d_err);
+    if (!created && !d3d_err.empty()) {
+      blog(LOG_WARNING,
+           "[obs-scrcpy-source] LUID-matched D3D11VA device unavailable (%s); "
+           "trying default D3D11VA device",
+           d3d_err.c_str());
+    }
+  }
+
+  if (!created) {
+    const int ret = av_hwdevice_ctx_create(
+        &ctx->hw_device_ctx, AV_HWDEVICE_TYPE_D3D11VA, nullptr, nullptr, 0);
+    if (ret < 0) {
+      blog(LOG_WARNING,
+           "[obs-scrcpy-source] D3D11VA device unavailable, using software "
+           "decode: %s",
+           av_error(ret).c_str());
+      hardware_format = AV_PIX_FMT_NONE;
+      return false;
+    }
   }
 
   ctx->opaque = &hardware_format;
@@ -872,10 +542,11 @@ bool configure_d3d11va_decoder(AVCodecContext *ctx, const AVCodec *codec,
   return true;
 }
 
-AVCodecContext *create_video_decoder_context(const AVCodec *codec,
-                                             uint32_t width, uint32_t height,
-                                             bool &hardware_decode,
-                                             AVPixelFormat &hardware_format) {
+AVCodecContext *create_video_decoder_context(
+    const AVCodec *codec, uint32_t width, uint32_t height,
+    const LUID *obs_luid, bool has_obs_luid, bool prefer_gpu_zero_copy,
+    bool &hardware_decode, AVPixelFormat &hardware_format,
+    std::string &adapter_name_out) {
   AVCodecContext *ctx = avcodec_alloc_context3(codec);
   if (!ctx) {
     return nullptr;
@@ -883,7 +554,10 @@ AVCodecContext *create_video_decoder_context(const AVCodec *codec,
 
   configure_software_decoder(ctx, width, height);
   hardware_format = AV_PIX_FMT_NONE;
-  hardware_decode = configure_d3d11va_decoder(ctx, codec, hardware_format);
+  adapter_name_out.clear();
+  hardware_decode = configure_d3d11va_decoder(
+      ctx, codec, obs_luid, has_obs_luid, prefer_gpu_zero_copy,
+      hardware_format, adapter_name_out);
 
   int ret = avcodec_open2(ctx, codec, nullptr);
   if (ret < 0 && hardware_decode) {
@@ -899,6 +573,7 @@ AVCodecContext *create_video_decoder_context(const AVCodec *codec,
     configure_software_decoder(ctx, width, height);
     hardware_decode = false;
     hardware_format = AV_PIX_FMT_NONE;
+    adapter_name_out.clear();
     ret = avcodec_open2(ctx, codec, nullptr);
   }
 
@@ -1019,9 +694,34 @@ bool post_bridge_raw_frame(const std::vector<uint8_t> &frame, int width,
 
 } // namespace
 
-ScrcpyRuntime::ScrcpyRuntime(obs_source_t *source) : source_(source) {}
+ScrcpyRuntime::ScrcpyRuntime(obs_source_t *source)
+    : source_(source), presenter_(std::make_unique<ObsVideoPresenter>()) {}
 
 ScrcpyRuntime::~ScrcpyRuntime() { stop(); }
+
+void ScrcpyRuntime::initialize_obs_graphics() {
+  if (presenter_) {
+    presenter_->initialize_obs_graphics_info();
+  }
+}
+
+void ScrcpyRuntime::destroy_obs_resources() {
+  stop();
+  if (presenter_) {
+    presenter_->destroy_obs_resources();
+  }
+}
+
+void ScrcpyRuntime::render(gs_effect_t *effect) {
+  if (presenter_) {
+    presenter_->render(effect);
+  }
+}
+
+StreamTelemetrySnapshot ScrcpyRuntime::telemetry_snapshot() const {
+  std::lock_guard<std::mutex> lock(telemetry_mutex_);
+  return telemetry_;
+}
 
 void ScrcpyRuntime::start(const ScrcpySettings &settings) {
   stop();
@@ -1033,11 +733,21 @@ void ScrcpyRuntime::start(const ScrcpySettings &settings) {
   last_bridge_frame_at_ = {};
   latest_video_pts_us_ = 0;
   latest_presented_video_pts_us_ = 0;
+  has_clock_offset_ = false;
+  session_clock_offset_ns_ = 0;
   disconnected_frame_visible_ = false;
+  {
+    std::lock_guard<std::mutex> lock(telemetry_mutex_);
+    telemetry_ = StreamTelemetrySnapshot{};
+    telemetry_.state = "Connecting";
+    telemetry_.codec = settings_.video_codec;
+    telemetry_.video_path =
+        settings_.gpu_zero_copy ? "D3D11 Zero-Copy (pending)" : "CPU (pending)";
+  }
   if (settings_.show_disconnected_frame) {
     output_disconnected_frame();
-  } else {
-    obs_source_output_video(source_, nullptr);
+  } else if (presenter_) {
+    presenter_->clear();
   }
   if (settings_.cv_bridge_enabled) {
     bridge_thread_ = std::thread(&ScrcpyRuntime::bridge_loop, this);
@@ -1083,7 +793,7 @@ uint32_t ScrcpyRuntime::width() const { return width_.load(); }
 uint32_t ScrcpyRuntime::height() const { return height_.load(); }
 
 void ScrcpyRuntime::output_disconnected_frame() {
-  if (stopping_ || !settings_.show_disconnected_frame) {
+  if (stopping_ || !settings_.show_disconnected_frame || !presenter_) {
     return;
   }
 
@@ -1102,18 +812,8 @@ void ScrcpyRuntime::output_disconnected_frame() {
     return;
   }
 
-  obs_source_frame frame = {};
-  frame.data[0] = disconnected.bgra.data();
-  frame.linesize[0] = disconnected.stride;
-  frame.width = disconnected.width;
-  frame.height = disconnected.height;
-  frame.timestamp = os_gettime_ns();
-  frame.format = VIDEO_FORMAT_BGRA;
-  frame.full_range = true;
-  video_format_get_parameters_for_format(
-      VIDEO_CS_SRGB, VIDEO_RANGE_FULL, frame.format, frame.color_matrix,
-      frame.color_range_min, frame.color_range_max);
-  obs_source_output_video(source_, &frame);
+  presenter_->submit_cpu_bgra(disconnected.bgra.data(), disconnected.stride,
+                              disconnected.width, disconnected.height);
   blog(LOG_INFO,
        "[obs-scrcpy-source] showing device disconnected frame at %ux%u",
        disconnected.width, disconnected.height);
@@ -1132,6 +832,11 @@ void ScrcpyRuntime::run() {
         if (video_stream_ended_) {
           blog(LOG_WARNING, "[obs-scrcpy-source] video stream ended; "
                             "reconnecting automatically");
+          {
+            std::lock_guard<std::mutex> lock(telemetry_mutex_);
+            telemetry_.state = "Reconnecting";
+            telemetry_.last_recovery_reason = "Video stream ended";
+          }
           break;
         }
 
@@ -1142,6 +847,11 @@ void ScrcpyRuntime::run() {
                "[obs-scrcpy-source] no first video frame within %u ms; "
                "reconnecting automatically",
                kFirstVideoFrameTimeoutMs);
+          {
+            std::lock_guard<std::mutex> lock(telemetry_mutex_);
+            telemetry_.state = "Reconnecting";
+            telemetry_.last_recovery_reason = "First-frame watchdog timeout";
+          }
           break;
         }
 
@@ -1151,6 +861,11 @@ void ScrcpyRuntime::run() {
           if (wait == WAIT_OBJECT_0) {
             blog(LOG_INFO, "[obs-scrcpy-source] scrcpy server exited; "
                            "reconnecting automatically");
+            {
+              std::lock_guard<std::mutex> lock(telemetry_mutex_);
+              telemetry_.state = "Reconnecting";
+              telemetry_.last_recovery_reason = "scrcpy server exited";
+            }
             break;
           }
         } else {
@@ -1167,6 +882,14 @@ void ScrcpyRuntime::run() {
     output_disconnected_frame();
 
     ++retry_count;
+    {
+      std::lock_guard<std::mutex> lock(telemetry_mutex_);
+      telemetry_.state = "Disconnected (reconnecting)";
+      telemetry_.reconnect_count += 1;
+      if (telemetry_.last_recovery_reason.empty()) {
+        telemetry_.last_recovery_reason = "Waiting for device";
+      }
+    }
     const auto delay =
         std::chrono::milliseconds(scrcpy_reconnect_delay_ms(retry_count));
     blog(LOG_INFO,
@@ -1266,6 +989,13 @@ bool ScrcpyRuntime::start_session() {
   first_video_frame_at_ns_ = 0;
   latest_video_pts_us_ = 0;
   latest_presented_video_pts_us_ = 0;
+  has_clock_offset_ = false;
+  session_clock_offset_ns_ = 0;
+  {
+    std::lock_guard<std::mutex> lock(telemetry_mutex_);
+    telemetry_.state = "Streaming";
+    telemetry_.device_label = device_name_;
+  }
   video_thread_ = std::thread(&ScrcpyRuntime::video_loop, this);
   SetThreadPriority(static_cast<HANDLE>(video_thread_.native_handle()),
                     THREAD_PRIORITY_ABOVE_NORMAL);
@@ -1528,20 +1258,49 @@ void ScrcpyRuntime::video_loop() {
   width_ = session_width;
   height_ = session_height;
 
+  LUID obs_luid = {};
+  const bool has_obs_luid = presenter_ && presenter_->obs_adapter_luid(obs_luid);
+  const bool can_zero_copy =
+      settings_.gpu_zero_copy && presenter_ &&
+      presenter_->obs_supports_d3d11_zero_copy();
+
   AVPixelFormat hardware_format = AV_PIX_FMT_NONE;
   bool hardware_decode = false;
+  std::string d3d11_adapter;
   AVCodecContext *ctx = create_video_decoder_context(
-      codec, session_width, session_height, hardware_decode, hardware_format);
+      codec, session_width, session_height, has_obs_luid ? &obs_luid : nullptr,
+      has_obs_luid, can_zero_copy, hardware_decode, hardware_format,
+      d3d11_adapter);
   if (!ctx) {
     return;
   }
 
+  bool zero_copy_active = can_zero_copy && hardware_decode;
+  auto describe_video_path = [&]() -> std::string {
+    if (zero_copy_active) {
+      return d3d11_adapter.empty() ? "D3D11 Zero-Copy GPU"
+                                   : "D3D11 Zero-Copy (" + d3d11_adapter + ")";
+    }
+    if (hardware_decode) {
+      return "D3D11VA -> CPU";
+    }
+    return "Software CPU";
+  };
+
+  {
+    std::lock_guard<std::mutex> lock(telemetry_mutex_);
+    telemetry_.state = "Streaming";
+    telemetry_.codec = codec->name ? codec->name : settings_.video_codec;
+    telemetry_.video_path = describe_video_path();
+    telemetry_.width = session_width;
+    telemetry_.height = session_height;
+  }
+
   blog(LOG_INFO,
        "[obs-scrcpy-source] video diagnostics: decoder=%s path=%s threads=%d "
-       "OBS buffering=%s CV bridge=%s",
-       codec->name ? codec->name : "unknown",
-       hardware_decode ? "D3D11VA" : "software", ctx->thread_count,
-       obs_source_async_unbuffered(source_) ? "disabled" : "enabled",
+       "render=direct-gpu CV bridge=%s",
+       codec->name ? codec->name : "unknown", describe_video_path().c_str(),
+       ctx->thread_count,
        settings_.cv_bridge_enabled ? "enabled" : "disabled");
 
   AVFrame *frame = av_frame_alloc();
@@ -1552,11 +1311,13 @@ void ScrcpyRuntime::video_loop() {
   bool waiting_for_keyframe = false;
   bool logged_first_frame = false;
   bool logged_unsupported_format = false;
+  bool logged_zero_copy_fallback = false;
   bool have_pts_baseline = false;
   uint64_t first_pts = 0;
   uint64_t latest_pts = 0;
   auto first_pts_received_at = std::chrono::steady_clock::now();
   auto next_diagnostics_at = first_pts_received_at + std::chrono::seconds(2);
+  auto last_diagnostics_at = first_pts_received_at;
   uint64_t interval_packets = 0;
   uint64_t interval_frames = 0;
   uint64_t interval_suppressed_frames = 0;
@@ -1580,47 +1341,26 @@ void ScrcpyRuntime::video_loop() {
        video_codec_options.empty() ? "(none)" : video_codec_options.c_str(),
        settings_.encoder_refresh_minutes);
 
-  auto emit_decoded_frame = [&](const AVFrame *output_frame,
-                                uint64_t timestamp_ns) -> bool {
-    if (!output_frame ||
-        output_frame->width != static_cast<int>(session_width) ||
-        output_frame->height != static_cast<int>(session_height)) {
-      log_dropped_frame("frame does not match active capture session",
-                        output_frame);
-      return false;
+  auto record_presented_frame = [&](int out_w, int out_h,
+                                    const char *path_label,
+                                    const char *format_name) {
+    disconnected_frame_visible_ = false;
+    if (first_video_frame_at_ns_.load() == 0) {
+      first_video_frame_at_ns_.store(os_gettime_ns());
     }
-    if (output_obs_video_frame(source_, output_frame, timestamp_ns)) {
-      disconnected_frame_visible_ = false;
-      if (first_video_frame_at_ns_.load() == 0) {
-        first_video_frame_at_ns_.store(os_gettime_ns());
-      }
-      ++interval_frames;
-      queue_bridge_frame(output_frame);
-      width_ = static_cast<uint32_t>(output_frame->width);
-      height_ = static_cast<uint32_t>(output_frame->height);
-      if (!logged_first_frame) {
-        const char *format_name = av_get_pix_fmt_name(
-            static_cast<AVPixelFormat>(output_frame->format));
-        blog(LOG_INFO, "[obs-scrcpy-source] output video frame %ux%u %s",
-             static_cast<uint32_t>(output_frame->width),
-             static_cast<uint32_t>(output_frame->height),
-             format_name ? format_name : "unknown");
-        logged_first_frame = true;
-      }
-      return true;
-    } else if (!logged_unsupported_format) {
-      const char *format_name =
-          av_get_pix_fmt_name(static_cast<AVPixelFormat>(output_frame->format));
-      blog(LOG_WARNING,
-           "[obs-scrcpy-source] unsupported decoded video format %s",
-           format_name ? format_name : "unknown");
-      logged_unsupported_format = true;
+    ++interval_frames;
+    width_ = static_cast<uint32_t>(out_w);
+    height_ = static_cast<uint32_t>(out_h);
+    if (!logged_first_frame) {
+      blog(LOG_INFO, "[obs-scrcpy-source] output video frame %ux%u %s (%s)",
+           static_cast<uint32_t>(out_w), static_cast<uint32_t>(out_h),
+           format_name ? format_name : "unknown", path_label);
+      logged_first_frame = true;
     }
-    return false;
   };
 
   auto transfer_and_emit_frame = [&](bool present_frame,
-                                     uint64_t timestamp_ns) -> bool {
+                                     uint64_t) -> bool {
     if (!present_frame) {
       ++interval_suppressed_frames;
       av_frame_unref(frame);
@@ -1628,23 +1368,91 @@ void ScrcpyRuntime::video_loop() {
       return false;
     }
 
-    const AVFrame *output_frame = frame;
-    if (hardware_decode && frame->format == hardware_format) {
+    if (!frame || frame->width != static_cast<int>(session_width) ||
+        frame->height != static_cast<int>(session_height)) {
+      log_dropped_frame("frame does not match active capture session", frame);
+      av_frame_unref(frame);
       av_frame_unref(software_frame);
-      const int transfer_ret =
-          av_hwframe_transfer_data(software_frame, frame, 0);
-      if (transfer_ret < 0) {
-        blog(LOG_WARNING,
-             "[obs-scrcpy-source] could not transfer D3D11VA frame: %s",
-             av_error(transfer_ret).c_str());
-        av_frame_unref(frame);
-        return false;
-      }
-      av_frame_copy_props(software_frame, frame);
-      output_frame = software_frame;
+      return false;
     }
 
-    const bool emitted = emit_decoded_frame(output_frame, timestamp_ns);
+    bool emitted = false;
+    if (hardware_decode && frame->format == hardware_format) {
+      if (zero_copy_active && presenter_) {
+        std::string zc_err;
+        if (presenter_->submit_d3d11_avframe(frame, &zc_err)) {
+          emitted = true;
+          record_presented_frame(frame->width, frame->height,
+                                 "D3D11 zero-copy", "d3d11");
+          // Only perform a sparse CPU transfer on the throttled frames that
+          // the optional MLBB CoPilot CV bridge actually consumes.
+          if (should_capture_bridge_frame()) {
+            av_frame_unref(software_frame);
+            if (av_hwframe_transfer_data(software_frame, frame, 0) == 0) {
+              av_frame_copy_props(software_frame, frame);
+              queue_bridge_frame(software_frame);
+            }
+          }
+        } else {
+          zero_copy_active = false;
+          if (!logged_zero_copy_fallback) {
+            blog(LOG_WARNING,
+                 "[obs-scrcpy-source] D3D11 zero-copy blit failed (%s); "
+                 "falling back to CPU upload path",
+                 zc_err.c_str());
+            logged_zero_copy_fallback = true;
+          }
+          std::lock_guard<std::mutex> lock(telemetry_mutex_);
+          telemetry_.video_path = describe_video_path();
+          telemetry_.last_recovery_reason = "Zero-copy fallback to CPU";
+        }
+      }
+
+      if (!emitted) {
+        av_frame_unref(software_frame);
+        const int transfer_ret =
+            av_hwframe_transfer_data(software_frame, frame, 0);
+        if (transfer_ret < 0) {
+          blog(LOG_WARNING,
+               "[obs-scrcpy-source] could not transfer D3D11VA frame: %s",
+               av_error(transfer_ret).c_str());
+          av_frame_unref(frame);
+          return false;
+        }
+        av_frame_copy_props(software_frame, frame);
+        if (presenter_ && presenter_->submit_cpu_avframe(software_frame)) {
+          emitted = true;
+          const char *fmt_name = av_get_pix_fmt_name(
+              static_cast<AVPixelFormat>(software_frame->format));
+          record_presented_frame(software_frame->width, software_frame->height,
+                                 "D3D11VA->CPU", fmt_name);
+          queue_bridge_frame(software_frame);
+        } else if (!logged_unsupported_format) {
+          const char *fmt_name = av_get_pix_fmt_name(
+              static_cast<AVPixelFormat>(software_frame->format));
+          blog(LOG_WARNING,
+               "[obs-scrcpy-source] unsupported decoded video format %s",
+               fmt_name ? fmt_name : "unknown");
+          logged_unsupported_format = true;
+        }
+      }
+    } else {
+      if (presenter_ && presenter_->submit_cpu_avframe(frame)) {
+        emitted = true;
+        const char *fmt_name =
+            av_get_pix_fmt_name(static_cast<AVPixelFormat>(frame->format));
+        record_presented_frame(frame->width, frame->height, "CPU", fmt_name);
+        queue_bridge_frame(frame);
+      } else if (!logged_unsupported_format) {
+        const char *fmt_name =
+            av_get_pix_fmt_name(static_cast<AVPixelFormat>(frame->format));
+        blog(LOG_WARNING,
+             "[obs-scrcpy-source] unsupported decoded video format %s",
+             fmt_name ? fmt_name : "unknown");
+        logged_unsupported_format = true;
+      }
+    }
+
     av_frame_unref(frame);
     av_frame_unref(software_frame);
     return emitted;
@@ -1750,10 +1558,15 @@ void ScrcpyRuntime::video_loop() {
       // while keeping the sockets, server, and last OBS frame alive.
       av_frame_unref(frame);
       av_frame_unref(software_frame);
+      if (presenter_) {
+        presenter_->reset_producer();
+      }
       bool next_hardware_decode = false;
+      std::string next_adapter;
       AVCodecContext *next_ctx = create_video_decoder_context(
-          codec, new_session_width, new_session_height, next_hardware_decode,
-          hardware_format);
+          codec, new_session_width, new_session_height,
+          has_obs_luid ? &obs_luid : nullptr, has_obs_luid, can_zero_copy,
+          next_hardware_decode, hardware_format, next_adapter);
       if (!next_ctx) {
         blog(
             LOG_ERROR,
@@ -1763,24 +1576,36 @@ void ScrcpyRuntime::video_loop() {
       avcodec_free_context(&ctx);
       ctx = next_ctx;
       hardware_decode = next_hardware_decode;
+      d3d11_adapter = next_adapter;
+      zero_copy_active = can_zero_copy && hardware_decode;
+      logged_zero_copy_fallback = false;
       session_width = new_session_width;
       session_height = new_session_height;
       width_ = new_session_width;
       height_ = new_session_height;
+      {
+        std::lock_guard<std::mutex> lock(telemetry_mutex_);
+        telemetry_.video_path = describe_video_path();
+        telemetry_.width = session_width;
+        telemetry_.height = session_height;
+        telemetry_.decoder_reset_count += 1;
+        telemetry_.last_recovery_reason = "Orientation/session reset";
+      }
       blog(LOG_INFO,
            "[obs-scrcpy-source] decoder reconfigured in place: path=%s %ux%u",
-           hardware_decode ? "D3D11VA" : "software", session_width,
-           session_height);
+           describe_video_path().c_str(), session_width, session_height);
 
       config.clear();
       config_pending = false;
       waiting_for_keyframe = false;
       have_pts_baseline = false;
+      has_clock_offset_ = false;
       first_pts = 0;
       latest_pts = 0;
       live_edge_policy = LiveEdgeVideoPolicy{};
       next_diagnostics_at =
           std::chrono::steady_clock::now() + std::chrono::seconds(2);
+      last_diagnostics_at = std::chrono::steady_clock::now();
       logged_first_frame = false;
       continue;
     }
@@ -1824,6 +1649,8 @@ void ScrcpyRuntime::video_loop() {
              "[obs-scrcpy-source] video clock discontinuity %+.1f ms; rebasing "
              "in place",
              current_pts_drift_ms);
+        std::lock_guard<std::mutex> lock(telemetry_mutex_);
+        telemetry_.last_recovery_reason = "Clock discontinuity rebase";
       }
     }
 
@@ -1864,6 +1691,15 @@ void ScrcpyRuntime::video_loop() {
         first_pts = latest_pts;
         first_pts_received_at = packet_received_at;
         next_diagnostics_at = packet_received_at + std::chrono::seconds(2);
+        last_diagnostics_at = packet_received_at;
+        const uint64_t now_obs_ns = os_gettime_ns();
+        const uint64_t video_pts_ns =
+            scrcpy_media_timestamp_ns(packet_pts_us, 0);
+        session_clock_offset_ns_.store(
+            static_cast<int64_t>(now_obs_ns) -
+                static_cast<int64_t>(video_pts_ns),
+            std::memory_order_relaxed);
+        has_clock_offset_.store(true, std::memory_order_release);
       }
 
       ++interval_packets;
@@ -1900,6 +1736,9 @@ void ScrcpyRuntime::video_loop() {
         config_pending = !config.empty();
         waiting_for_keyframe = true;
         have_pts_baseline = false;
+        std::lock_guard<std::mutex> lock(telemetry_mutex_);
+        telemetry_.decoder_reset_count += 1;
+        telemetry_.last_recovery_reason = "Decoder flush waiting for keyframe";
       } else if (is_keyframe) {
         waiting_for_keyframe = false;
       }
@@ -1938,24 +1777,43 @@ void ScrcpyRuntime::video_loop() {
             break;
           }
         }
+        const double diag_elapsed_s = std::max(
+            0.001, std::chrono::duration<double>(decode_output_finished_at -
+                                                 last_diagnostics_at)
+                       .count());
+        {
+          std::lock_guard<std::mutex> lock(telemetry_mutex_);
+          telemetry_.state = "Streaming";
+          telemetry_.video_path = describe_video_path();
+          telemetry_.width = width_.load();
+          telemetry_.height = height_.load();
+          telemetry_.fps =
+              static_cast<double>(interval_frames) / diag_elapsed_s;
+          telemetry_.decode_avg_ms = average_decode_output_ms;
+          telemetry_.decode_max_ms = max_decode_output_ms;
+          telemetry_.pts_drift_ms = pts_drift_ms;
+          telemetry_.frames_rendered += interval_frames;
+          telemetry_.frames_suppressed += interval_suppressed_frames;
+        }
         blog(LOG_INFO,
              "[obs-scrcpy-source] video latency: PTS drift=%+.1f ms, socket "
              "backlog<=%lu bytes, packets=%llu, frames=%llu, suppressed=%llu, "
              "decode+output avg=%.2f ms max=%.2f ms last=%.2f ms budget=%.2f "
-             "ms, OBS buffering=%s",
+             "ms, path=%s",
              pts_drift_ms, static_cast<unsigned long>(max_socket_backlog),
              static_cast<unsigned long long>(interval_packets),
              static_cast<unsigned long long>(interval_frames),
              static_cast<unsigned long long>(interval_suppressed_frames),
              average_decode_output_ms, max_decode_output_ms,
              last_decode_output_ms, frame_budget_ms,
-             obs_source_async_unbuffered(source_) ? "disabled" : "enabled");
+             describe_video_path().c_str());
         interval_packets = 0;
         interval_frames = 0;
         interval_suppressed_frames = 0;
         interval_decode_output_ms = 0.0;
         max_decode_output_ms = 0.0;
         max_socket_backlog = 0;
+        last_diagnostics_at = decode_output_finished_at;
         next_diagnostics_at =
             decode_output_finished_at + std::chrono::seconds(2);
       }
@@ -1966,8 +1824,8 @@ void ScrcpyRuntime::video_loop() {
 
   if (!stopping_ && settings_.show_disconnected_frame) {
     output_disconnected_frame();
-  } else {
-    obs_source_output_video(source_, nullptr);
+  } else if (presenter_) {
+    presenter_->clear();
   }
   av_packet_free(&packet);
   av_frame_free(&software_frame);
@@ -1975,22 +1833,30 @@ void ScrcpyRuntime::video_loop() {
   avcodec_free_context(&ctx);
 }
 
-void ScrcpyRuntime::queue_bridge_frame(const AVFrame *frame) {
+bool ScrcpyRuntime::should_capture_bridge_frame() const {
   if (stopping_ || !settings_.cv_bridge_enabled) {
-    return;
+    return false;
   }
   if (bridge_busy_.load(std::memory_order_relaxed)) {
-    return;
+    return false;
   }
-
   const auto now = std::chrono::steady_clock::now();
   const int fps =
       std::clamp(settings_.cv_bridge_fps, 1, kCvBridgeRealtimeMaxFps);
   const auto interval = std::chrono::milliseconds(1000 / fps);
   if (last_bridge_frame_at_.time_since_epoch().count() &&
       now - last_bridge_frame_at_ < interval) {
+    return false;
+  }
+  return true;
+}
+
+void ScrcpyRuntime::queue_bridge_frame(const AVFrame *frame) {
+  if (!frame || !frame->data[0] || !frame->data[1] ||
+      !should_capture_bridge_frame()) {
     return;
   }
+  const auto now = std::chrono::steady_clock::now();
 
   {
     std::lock_guard<std::mutex> lock(bridge_mutex_);
@@ -2119,8 +1985,19 @@ void ScrcpyRuntime::audio_loop() {
         swr, out_data, out_samples,
         const_cast<const uint8_t **>(frame->extended_data), frame->nb_samples);
     if (samples > 0) {
-      const uint64_t audio_timestamp_ns = scrcpy_media_timestamp_ns(
+      const uint64_t media_ts_ns = scrcpy_media_timestamp_ns(
           static_cast<uint64_t>(frame_pts), settings_.audio_buffer_ms);
+      uint64_t audio_timestamp_ns =
+          os_gettime_ns() +
+          static_cast<uint64_t>(settings_.audio_buffer_ms) * 1000000ULL;
+      if (has_clock_offset_.load(std::memory_order_acquire)) {
+        const int64_t anchored =
+            static_cast<int64_t>(media_ts_ns) +
+            session_clock_offset_ns_.load(std::memory_order_relaxed);
+        if (anchored > 0) {
+          audio_timestamp_ns = static_cast<uint64_t>(anchored);
+        }
+      }
       obs_source_audio audio = {};
       audio.data[0] = converted.data();
       audio.frames = static_cast<uint32_t>(samples);
@@ -2133,13 +2010,17 @@ void ScrcpyRuntime::audio_loop() {
 
       const auto now = std::chrono::steady_clock::now();
       if (now >= next_audio_debug_at) {
+        {
+          std::lock_guard<std::mutex> lock(telemetry_mutex_);
+          telemetry_.audio_frames = emitted_audio_frames;
+        }
         const uint64_t presented_pts = latest_presented_video_pts_us_.load();
         const int64_t av_delta_us =
             presented_pts > 0 ? frame_pts - static_cast<int64_t>(presented_pts)
                               : 0;
         blog(LOG_INFO,
              "[obs-scrcpy-source] audio sync: A/V PTS delta=%+.1f ms, target "
-             "delay=%d ms, timeline=shared-device-PTS, skipped=%llu, "
+             "delay=%d ms, timeline=anchored-device-PTS, skipped=%llu, "
              "emitted=%llu",
              static_cast<double>(av_delta_us) / 1000.0,
              settings_.audio_buffer_ms,

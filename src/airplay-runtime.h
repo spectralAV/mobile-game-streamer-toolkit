@@ -1,8 +1,13 @@
 #pragma once
 
+#include "airplay-dnssd.h"
+#include "obs-video-presenter.h"
+#include "stream-telemetry.h"
+
 #include <obs.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -21,12 +26,15 @@ struct AirPlaySettings {
   bool enabled = false;
   std::string receiver_name = kDefaultAirPlayReceiverName;
   std::string dll_path;
+  std::string network_interface; // Adapter GUID / friendly name / IPv4 ("" = Auto all)
   int32_t raop_port = kDefaultAirPlayRaopPort;
   int32_t airplay_port = kDefaultAirPlayPort;
   std::string resolution = "1440p";
   uint32_t display_width = 2560;
   uint32_t display_height = 1440;
   bool usb_tether_enabled = false;
+  std::string usb_tether_device; // Target Apple USB instance ID ("" = Auto)
+  bool gpu_zero_copy = true;
   bool show_disconnected_frame = true;
 };
 
@@ -109,11 +117,16 @@ public:
   AirPlayRuntime(const AirPlayRuntime &) = delete;
   AirPlayRuntime &operator=(const AirPlayRuntime &) = delete;
 
+  void initialize_obs_graphics();
+  void destroy_obs_resources();
+  void render(gs_effect_t *effect);
+
   bool start(const AirPlaySettings &settings);
   void stop();
 
   uint32_t width() const;
   uint32_t height() const;
+  StreamTelemetrySnapshot telemetry_snapshot() const;
 
 private:
   using FgServerStartHeadlessFn = void *(*)(const char *, unsigned int,
@@ -139,11 +152,12 @@ private:
                                    uint64_t pts, int is_key);
   bool ensure_h264_decoder();
   void reset_h264_decoder();
-  void output_decoded_video_frame(const AVFrame *frame);
+  void output_decoded_video_frame(const AVFrame *frame, double decode_ms);
   void log_media_cast_unsupported_once(const char *url);
   void load_sps_pps_cache();
   void save_sps_pps_cache();
   std::string get_sps_pps_cache_path() const;
+  void update_fps_telemetry_locked(double decode_ms);
 
   void connected(const char *remoteName, const char *remoteDeviceId) override;
   void disconnected(const char *remoteName,
@@ -179,15 +193,25 @@ private:
 
   obs_source_t *source_ = nullptr;
   AirPlaySettings settings_;
+  std::unique_ptr<ObsVideoPresenter> presenter_;
+  AirPlayDnssdAdvertiser dnssd_advertiser_;
 
   std::mutex mutex_;
   std::mutex video_mutex_;
   std::mutex audio_mutex_;
+  mutable std::mutex telemetry_mutex_;
+  StreamTelemetrySnapshot telemetry_;
+  std::chrono::steady_clock::time_point fps_window_start_{};
+  uint64_t fps_window_frames_ = 0;
+  double decode_window_ms_sum_ = 0.0;
+  double decode_window_ms_max_ = 0.0;
+
   uint64_t next_audio_ts_ = 0;
   uint64_t audio_frames_emitted_ = 0;
   uint64_t next_audio_log_ns_ = 0;
   std::string active_device_id_;
   std::string active_device_name_;
+  std::string bound_interface_label_;
   std::atomic<bool> stopping_{true};
   std::atomic<bool> running_{false};
   std::atomic<bool> unsupported_media_logged_{false};
@@ -196,11 +220,11 @@ private:
   std::atomic<bool> logged_first_audio_frame_{false};
   bool logged_encoded_video_path_ = false;
   bool logged_unsupported_video_format_ = false;
+  bool logged_zero_copy_fallback_ = false;
   std::atomic<bool> using_h264_access_units_{false};
 
   std::vector<uint8_t> cached_sps_pps_;
   bool config_pending_ = false;
-  std::vector<uint8_t> video_buffer_storage_;
 
   void *library_ = nullptr;
   void *server_ = nullptr;
@@ -210,9 +234,13 @@ private:
   FgServerStartLegacyFn fg_server_start_legacy_ = nullptr;
   FgServerStopFn fg_server_stop_ = nullptr;
   FgServerScaleFn fg_server_scale_ = nullptr;
+
   AVCodecContext *video_decoder_ = nullptr;
   AVFrame *video_frame_ = nullptr;
+  AVFrame *video_sw_frame_ = nullptr;
   AVPacket *video_packet_ = nullptr;
+  bool video_hw_decode_ = false;
+  int video_hw_format_ = -1; // AV_PIX_FMT_NONE
 
   std::atomic<uint32_t> width_{1280};
   std::atomic<uint32_t> height_{720};

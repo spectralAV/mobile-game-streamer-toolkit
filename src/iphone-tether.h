@@ -1,11 +1,20 @@
 #pragma once
 
-#include <cstdint>
-#include <string>
-#include <vector>
 #include <atomic>
+#include <cstdint>
 #include <mutex>
+#include <string>
 #include <thread>
+#include <vector>
+
+struct AppleUsbDeviceInfo {
+  std::string instance_id;
+  std::string friendly_name;
+  std::string short_serial;
+  uint16_t pid = 0;
+
+  std::string display_label() const;
+};
 
 struct IPhoneTetherStatus {
   bool active = false;
@@ -13,6 +22,7 @@ struct IPhoneTetherStatus {
   std::string state_text;
   std::string phone_name;
   std::string phone_id;
+  std::string target_device_id;
   std::string adapter_name;
   std::string uplink_name;
   std::string leased_ip;
@@ -20,8 +30,17 @@ struct IPhoneTetherStatus {
   uint64_t tx_bytes = 0;
   uint32_t rx_speed_kbps = 0;
   uint32_t tx_speed_kbps = 0;
+  uint32_t mode_switch_attempts = 0;
+  uint32_t recovery_count = 0;
   std::string error_message;
 };
+
+// Pure helpers exposed for unit testing and protocol serialization:
+bool ClassifyAppleUsbInstanceId(const std::string &instance_id,
+                                uint16_t &pid_out, bool &is_ipad_out,
+                                std::string &short_serial_out);
+std::string EscapeJsonString(const std::string &raw);
+std::string UnescapeJsonString(const std::string &escaped);
 
 enum class TetherMonitorState {
   Idle,
@@ -41,6 +60,15 @@ public:
 
   IPhoneTetherManager(const IPhoneTetherManager &) = delete;
   IPhoneTetherManager &operator=(const IPhoneTetherManager &) = delete;
+
+  // Read-only enumeration of currently connected Apple iPhone/iPad USB composite
+  // devices. Safe to call from non-elevated OBS UI processes without launching
+  // the helper or touching any drivers.
+  static std::vector<AppleUsbDeviceInfo> EnumerateAppleDevices();
+
+  // Pins reverse tethering to a specific Apple USB instance ID (empty = auto).
+  void SetTargetDevice(const std::string &target_instance_id);
+  std::string GetTargetDevice() const;
 
   // Starts reverse tethering (mode switch, CDC-NCM enumeration, ICS sharing)
   bool StartShare(std::string &error_msg);
@@ -86,11 +114,12 @@ private:
   std::atomic<bool> monitor_running_{false};
   std::atomic<bool> filter_attached_{false};
   std::thread monitor_thread_;
-  std::mutex state_mutex_;
+  mutable std::mutex state_mutex_;
   TetherMonitorState monitor_state_ = TetherMonitorState::Idle;
 
   bool running_ = false;
   bool was_active_ = false;
+  std::wstring target_phone_id_;
   std::wstring current_phone_id_;
   std::wstring current_phone_name_;
   std::wstring current_adapter_name_;
@@ -104,6 +133,8 @@ private:
   uint64_t last_stats_time_ns_ = 0;
   uint32_t cur_rx_speed_kbps_ = 0;
   uint32_t cur_tx_speed_kbps_ = 0;
+  uint32_t mode_switch_attempts_ = 0;
+  uint32_t recovery_count_ = 0;
 
   void *libusb_module_ = nullptr;
 };

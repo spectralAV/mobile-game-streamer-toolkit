@@ -5,9 +5,11 @@
 Thank you for installing the OBS scrcpy Source Plugin!
 
 All necessary runtime files and system drivers have been installed out of the box:
-  - OBS scrcpy source plugin with hardware-accelerated FFmpeg decoding (D3D11VA)
+  - OBS scrcpy & AirPlay plugin v1.0.0 with native D3D11 zero-copy GPU rendering
+    and FFmpeg 8.0.1 D3D11VA hardware acceleration (+ 10 UI languages)
   - scrcpy 4.1 runtime & ADB tools (installed to C:\Program Files\scrcpy\4.1)
-  - Apple AirPlay 2 receiver runtime & iPhone / iPad USB Reverse Tethering helper
+  - Apple AirPlay 2 receiver runtime, per-interface Bonjour binding, and
+    multi-device iPhone / iPad USB Reverse Tethering helper
   - Apple Bonjour Service (mDNS discovery for AirPlay)
   - Apple Mobile Device Support + WHQL Apple USB/NCM & signed libusb0 drivers
   - Windows Defender Firewall inbound rules for OBS AirPlay & mDNS
@@ -30,8 +32,8 @@ All necessary runtime files and system drivers have been installed out of the bo
    - Click '+' under Sources -> select "scrcpy Device Source".
    - Click "Refresh devices" and select your phone (default scrcpy path:
      C:\Program Files\scrcpy\4.1\scrcpy.exe).
-   - Video and audio decode directly in OBS via GPU hardware acceleration
-     (D3D11VA) without opening an external desktop window!
+   - Video and audio decode directly in OBS via native D3D11VA + GPU zero-copy
+     textures without opening an external desktop window!
 
 2. How to set up Apple iPhone / iPad / Mac (Apple AirPlay Source):
    Apple devices start streaming from the quick settings bar (Control Center):
@@ -55,10 +57,14 @@ All necessary runtime files and system drivers have been installed out of the bo
      Explorer, iTunes, and Apple Devices work normally).
 
 3. Low Latency Streaming Tips:
+   - GPU zero-copy: Keep "Use D3D11 GPU zero-copy texture path" checked (default)
+     and click "Refresh diagnostics" in source properties to verify active FPS,
+     decode latency, and GPU zero-copy status.
    - Audio buffer: set to 0 ms for lowest latency.
    - Video encoder: Leave on Auto or pick a hardware encoder
      (e.g., c2.google.avc.encoder or c2.qti.avc.encoder).
-   - For AirPlay, ensure your PC and iOS device are on the same 5 GHz Wi-Fi.
+   - For AirPlay on multi-NIC PCs (Wi-Fi + Ethernet + USB), bind "Network
+     interface" to the exact adapter your iPhone/iPad connects through.
 
 To uninstall:
    Go to Windows Settings -> Apps -> Installed apps -> OBS scrcpy Source Plugin.

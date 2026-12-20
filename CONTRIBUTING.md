@@ -1,6 +1,6 @@
 # Contributing To Mobile Game Streamer Toolkit
 
-Thanks for helping make Mobile Game Streamer Toolkit better. This project is in active public development toward `1.0.0`, so the most useful contributions are focused, reproducible, and easy to verify.
+Thanks for helping make Mobile Game Streamer Toolkit better. With `v1.0.0` stable, the most useful contributions are focused, backward-compatible with `settings_schema_version = 1`, reproducible, and backed by automated tests.
 
 ## Development Setup
 
@@ -51,7 +51,7 @@ Build the standalone Windows installer and portable ZIP archive (when full `vend
 
 - [ ] The change has a clear user or maintainer benefit.
 - [ ] `.\scripts\configure-build.ps1 -Build -Configuration RelWithDebInfo` succeeds without errors.
-- [ ] `ctest --test-dir build -C RelWithDebInfo --output-on-failure` passes (`100% tests passed`).
+- [ ] `ctest --test-dir build -C RelWithDebInfo --output-on-failure` passes (`100% tests passed`, all 11 suites including locale parity and D3D11/loopback/replay integration tests).
 - [ ] Docs are updated when behavior, properties, or setup steps change.
 - [ ] No secrets, tokens, private device logs, or large binary blobs are committed.
 - [ ] Stock Windows / Apple USB driver behavior remains completely untouched when OBS tethering is inactive.

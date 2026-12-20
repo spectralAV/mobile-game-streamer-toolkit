@@ -15,8 +15,10 @@ public:
 
   void update(obs_data_t *settings);
   AirPlaySettings settings_snapshot() const;
+  StreamTelemetrySnapshot telemetry_snapshot() const;
   uint32_t width() const;
   uint32_t height() const;
+  void render(gs_effect_t *effect);
   void request_restart();
 
 private:

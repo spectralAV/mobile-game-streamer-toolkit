@@ -6,8 +6,8 @@ Mobile Game Streamer Toolkit runs locally inside OBS Studio and includes an opti
 
 | Version | Security support |
 | --- | --- |
-| `0.3.x` | Active public development support |
-| Earlier versions | Not supported — upgrade to `v0.3.9` or newer |
+| `1.0.x` | Active production support |
+| `0.3.x` and earlier | End of life — upgrade to `v1.0.0` or newer |
 
 ## Reporting A Vulnerability
 

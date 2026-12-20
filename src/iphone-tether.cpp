@@ -59,6 +59,29 @@ std::string WideToUtf8(const std::wstring &wstr)
   return result;
 }
 
+std::wstring Utf8ToWide(const std::string &str)
+{
+  if (str.empty()) return {};
+  int size = MultiByteToWideChar(CP_UTF8, 0, str.data(), (int)str.size(), nullptr, 0);
+  if (size <= 0) return {};
+  std::wstring result(size, L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, str.data(), (int)str.size(), &result[0], size);
+  return result;
+}
+
+std::string ExtractShortSerial(const std::string &instance_id)
+{
+  const size_t slash = instance_id.find_last_of('\\');
+  if (slash == std::string::npos || slash + 1 >= instance_id.size()) {
+    return {};
+  }
+  const std::string tail = instance_id.substr(slash + 1);
+  if (tail.size() <= 8) {
+    return tail;
+  }
+  return tail.substr(tail.size() - 8);
+}
+
 uint64_t GetCurrentTimeNs()
 {
   using namespace std::chrono;
@@ -187,6 +210,176 @@ void LogTether(const std::string &msg)
 
 } // namespace
 
+std::string AppleUsbDeviceInfo::display_label() const
+{
+  std::ostringstream ss;
+  ss << (friendly_name.empty() ? "Apple Device" : friendly_name)
+     << " (PID_" << std::uppercase << std::hex << std::setw(4) << std::setfill('0') << pid;
+  if (!short_serial.empty()) {
+    ss << " - ..." << short_serial;
+  }
+  ss << ")";
+  return ss.str();
+}
+
+bool ClassifyAppleUsbInstanceId(const std::string &instance_id,
+                                uint16_t &pid_out, bool &is_ipad_out,
+                                std::string &short_serial_out)
+{
+  pid_out = 0;
+  is_ipad_out = false;
+  short_serial_out.clear();
+
+  const std::wstring wide = Utf8ToWide(instance_id);
+  if (!IsAppleMobileCompositeId(wide)) {
+    return false;
+  }
+  if (!ExtractUsbPid(wide, pid_out)) {
+    return false;
+  }
+  is_ipad_out = IsIPadPid(pid_out);
+  short_serial_out = ExtractShortSerial(instance_id);
+  return true;
+}
+
+std::string EscapeJsonString(const std::string &raw)
+{
+  std::string out;
+  out.reserve(raw.size() + 8);
+  for (unsigned char c : raw) {
+    switch (c) {
+    case '\\':
+      out += "\\\\";
+      break;
+    case '"':
+      out += "\\\"";
+      break;
+    case '\n':
+      out += "\\n";
+      break;
+    case '\r':
+      out += "\\r";
+      break;
+    case '\t':
+      out += "\\t";
+      break;
+    default:
+      if (c >= 0x20) {
+        out.push_back(static_cast<char>(c));
+      }
+      break;
+    }
+  }
+  return out;
+}
+
+std::string UnescapeJsonString(const std::string &escaped)
+{
+  std::string out;
+  out.reserve(escaped.size());
+  for (size_t i = 0; i < escaped.size(); ++i) {
+    if (escaped[i] == '\\' && i + 1 < escaped.size()) {
+      const char next = escaped[++i];
+      switch (next) {
+      case '\\':
+        out.push_back('\\');
+        break;
+      case '"':
+        out.push_back('"');
+        break;
+      case 'n':
+        out.push_back('\n');
+        break;
+      case 'r':
+        out.push_back('\r');
+        break;
+      case 't':
+        out.push_back('\t');
+        break;
+      default:
+        out.push_back(next);
+        break;
+      }
+    } else {
+      out.push_back(escaped[i]);
+    }
+  }
+  return out;
+}
+
+std::vector<AppleUsbDeviceInfo> IPhoneTetherManager::EnumerateAppleDevices()
+{
+  std::vector<AppleUsbDeviceInfo> devices;
+  ULONG len = 0;
+  if (CM_Get_Device_ID_List_SizeW(&len, L"USB", CM_GETIDLIST_FILTER_ENUMERATOR) != CR_SUCCESS || len <= 1) {
+    return devices;
+  }
+
+  std::vector<wchar_t> buffer(len);
+  if (CM_Get_Device_ID_ListW(L"USB", buffer.data(), len, CM_GETIDLIST_FILTER_ENUMERATOR) != CR_SUCCESS) {
+    return devices;
+  }
+
+  for (const wchar_t *p = buffer.data(); *p; p += wcslen(p) + 1) {
+    std::wstring s = p;
+    if (!IsAppleMobileCompositeId(s)) {
+      continue;
+    }
+    DEVNODE dn = 0;
+    if (CM_Locate_DevNodeW(&dn, (DEVINSTID_W)p, CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS) {
+      continue;
+    }
+    ULONG devStatus = 0, devProblem = 0;
+    if (CM_Get_DevNode_Status(&devStatus, &devProblem, dn, 0) != CR_SUCCESS) {
+      continue;
+    }
+
+    uint16_t pid = 0;
+    ExtractUsbPid(s, pid);
+    std::wstring friendly;
+    DEVPROPTYPE propType = 0;
+    wchar_t busDesc[128] = {0};
+    ULONG busDescLen = sizeof(busDesc);
+    if (CM_Get_DevNode_PropertyW(dn, &DEVPKEY_Device_BusReportedDeviceDesc, &propType,
+                                 (PBYTE)busDesc, &busDescLen, 0) == CR_SUCCESS &&
+        propType == DEVPROP_TYPE_STRING && busDesc[0]) {
+      std::wstring bd = busDesc;
+      if (CaseInsensitiveContains(bd, L"iPad")) {
+        friendly = L"Apple iPad";
+      } else if (CaseInsensitiveContains(bd, L"iPhone")) {
+        friendly = L"Apple iPhone";
+      } else {
+        friendly = L"Apple " + bd;
+      }
+    } else if (IsIPadPid(pid)) {
+      friendly = L"Apple iPad";
+    } else {
+      friendly = L"Apple iPhone";
+    }
+
+    AppleUsbDeviceInfo info;
+    info.instance_id = WideToUtf8(s);
+    info.friendly_name = WideToUtf8(friendly);
+    info.short_serial = ExtractShortSerial(info.instance_id);
+    info.pid = pid;
+    devices.push_back(std::move(info));
+  }
+
+  return devices;
+}
+
+void IPhoneTetherManager::SetTargetDevice(const std::string &target_instance_id)
+{
+  std::lock_guard<std::mutex> lock(state_mutex_);
+  target_phone_id_ = Utf8ToWide(target_instance_id);
+}
+
+std::string IPhoneTetherManager::GetTargetDevice() const
+{
+  std::lock_guard<std::mutex> lock(state_mutex_);
+  return WideToUtf8(target_phone_id_);
+}
+
 IPhoneTetherManager::IPhoneTetherManager()
 {
   EnsureLibusbLoaded();
@@ -258,58 +451,20 @@ bool IPhoneTetherManager::EnsureLibusbLoaded()
 
 bool IPhoneTetherManager::FindIPhoneDevice(std::wstring &instance_id, std::wstring &friendly_name)
 {
-  ULONG len = 0;
-  if (CM_Get_Device_ID_List_SizeW(&len, L"USB", CM_GETIDLIST_FILTER_ENUMERATOR) != CR_SUCCESS || len <= 1) {
-    return false;
+  std::wstring pinned_target;
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    pinned_target = target_phone_id_;
   }
 
-  std::vector<wchar_t> buffer(len);
-  if (CM_Get_Device_ID_ListW(L"USB", buffer.data(), len, CM_GETIDLIST_FILTER_ENUMERATOR) != CR_SUCCESS) {
-    return false;
-  }
-
-  for (const wchar_t *p = buffer.data(); *p; p += wcslen(p) + 1) {
-    std::wstring s = p;
-    if (!IsAppleMobileCompositeId(s)) {
+  const auto devices = EnumerateAppleDevices();
+  for (const auto &dev : devices) {
+    const std::wstring id_wide = Utf8ToWide(dev.instance_id);
+    if (!pinned_target.empty() && _wcsicmp(id_wide.c_str(), pinned_target.c_str()) != 0) {
       continue;
     }
-
-    // CM_Get_Device_ID_ListW returns ALL historical/unplugged USB instances in Enum\USB.
-    // Verify the composite devnode is physically present right now via CM_LOCATE_DEVNODE_NORMAL
-    // and CM_Get_DevNode_Status so an unplugged iPhone (PID_12A8) never shadows a connected iPad (PID_12AB).
-    DEVNODE dn = 0;
-    if (CM_Locate_DevNodeW(&dn, (DEVINSTID_W)p, CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS) {
-      continue;
-    }
-    ULONG devStatus = 0, devProblem = 0;
-    if (CM_Get_DevNode_Status(&devStatus, &devProblem, dn, 0) != CR_SUCCESS) {
-      continue;
-    }
-
-    instance_id = p;
-    uint16_t pid = 0;
-    ExtractUsbPid(s, pid);
-
-    // Prefer USB BusReportedDeviceDesc ("iPad" / "iPhone") over generic "Apple Mobile Device USB Composite Device"
-    DEVPROPTYPE propType = 0;
-    wchar_t busDesc[128] = {0};
-    ULONG busDescLen = sizeof(busDesc);
-    if (CM_Get_DevNode_PropertyW(dn, &DEVPKEY_Device_BusReportedDeviceDesc, &propType,
-                                 (PBYTE)busDesc, &busDescLen, 0) == CR_SUCCESS &&
-        propType == DEVPROP_TYPE_STRING && busDesc[0]) {
-      std::wstring bd = busDesc;
-      if (CaseInsensitiveContains(bd, L"iPad")) {
-        friendly_name = L"Apple iPad";
-      } else if (CaseInsensitiveContains(bd, L"iPhone")) {
-        friendly_name = L"Apple iPhone";
-      } else {
-        friendly_name = L"Apple " + bd;
-      }
-    } else if (IsIPadPid(pid)) {
-      friendly_name = L"Apple iPad";
-    } else {
-      friendly_name = L"Apple iPhone";
-    }
+    instance_id = id_wide;
+    friendly_name = Utf8ToWide(dev.friendly_name);
     return true;
   }
 
@@ -329,6 +484,10 @@ bool IPhoneTetherManager::EnsureDeviceHealthy(const std::wstring &phone_id)
       if ((status & DN_HAS_PROBLEM) || problem != 0) {
         LogTether("Composite devnode " + WideToUtf8(phone_id) + " has problem (code " +
                   std::to_string(problem) + "). Healing device to safe config 2...");
+        {
+          std::lock_guard<std::mutex> lock(state_mutex_);
+          ++recovery_count_;
+        }
         SetRegistryConfigIndex(phone_id, kSafeIndex, 0);
         std::wstring disCmd = L"pnputil.exe /disable-device \"" + phone_id + L"\"";
         RunHiddenCommand(disCmd);
@@ -1687,7 +1846,9 @@ void IPhoneTetherManager::MonitorLoop()
       {
         std::lock_guard<std::mutex> lock(state_mutex_);
         monitor_state_ = TetherMonitorState::Disconnected;
-        last_error_ = "No iPhone or iPad detected on USB. Connect cable & unlock screen.";
+        last_error_ = target_phone_id_.empty()
+            ? "No iPhone or iPad detected on USB. Connect cable & unlock screen."
+            : "Selected Apple device not detected on USB. Connect cable & unlock screen.";
         running_ = false;
         current_phone_id_.clear();
         current_phone_name_.clear();
@@ -1735,6 +1896,11 @@ void IPhoneTetherManager::MonitorLoop()
       LogTether("Apple NCM adapter not active for " + WideToUtf8(phone_name) + " [" + WideToUtf8(phone_id) +
                 "] (has_ncm=" + std::to_string(has_ncm) +
                 ", is_up=" + std::to_string(is_ncm_up) + "). Performing mode switch sequence...");
+
+      {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        ++mode_switch_attempts_;
+      }
 
       std::string mode_err;
       if (!PerformModeSwitch(3, phone_id, mode_err)) {
@@ -2015,6 +2181,7 @@ IPhoneTetherStatus IPhoneTetherManager::GetStatus()
   st.connecting = monitor_running_ && !running_;
   st.phone_name = WideToUtf8(current_phone_name_);
   st.phone_id = WideToUtf8(current_phone_id_);
+  st.target_device_id = WideToUtf8(target_phone_id_);
   st.adapter_name = WideToUtf8(current_adapter_name_);
   st.uplink_name = WideToUtf8(current_uplink_name_);
   st.leased_ip = current_leased_ip_;
@@ -2023,6 +2190,8 @@ IPhoneTetherStatus IPhoneTetherManager::GetStatus()
   st.tx_bytes = last_tx_bytes_;
   st.rx_speed_kbps = cur_rx_speed_kbps_;
   st.tx_speed_kbps = cur_tx_speed_kbps_;
+  st.mode_switch_attempts = mode_switch_attempts_;
+  st.recovery_count = recovery_count_;
 
   const std::string dev_label = st.phone_name.empty() ? "iPhone/iPad" : st.phone_name;
 

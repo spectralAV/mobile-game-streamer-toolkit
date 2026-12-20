@@ -1,104 +1,72 @@
-# Architecture
+# Architecture (`v1.0.0`)
 
 ## Why a native source
 
-The requested behavior cannot be cleanly delivered by window capture, because the scrcpy client window would still exist and OBS would be capturing a rendered desktop window. The source should instead connect to the scrcpy transport directly and publish decoded frames/audio to OBS.
+Capturing a separate desktop `scrcpy` or AirPlay mirroring window adds compositor latency, window-occlusion fragility, and unnecessary GPU/CPU copies. Mobile Game Streamer Toolkit instead ingests Android `scrcpy` sockets and Apple AirPlay 2 H.264/PCM streams natively inside OBS Studio (`OBS_SOURCE_VIDEO | OBS_SOURCE_AUDIO`) and renders directly on the OBS graphics device.
 
 ## Data path
 
+### Android (`obs_scrcpy_source`)
+
 ```text
 Android device
-  -> scrcpy server
-  -> ADB tunnel sockets
-  -> bounded OBS plugin transport reader
-  -> FFmpeg D3D11VA decoder or threaded software fallback
-  -> obs_source_output_video() in async-unbuffered mode
-  -> obs_source_output_audio()
-  -> OBS scene/output encoder
-  -> optional throttled localhost raw BGRA bridge
-  -> MLBB CoPilot CV/reasoning pipeline
+  -> scrcpy-server (control=false, read-only)
+  -> ADB reverse TCP sockets (video + audio)
+  -> bounded OBS plugin transport reader + LiveEdgeVideoPolicy
+  -> FFmpeg D3D11VA hardware decoder (matched to OBS GPU adapter LUID)
+       |
+       +-> [Primary: Zero-Copy GPU]
+       |     ID3D11VideoProcessorBlt -> double-buffered DXGI keyed-mutex BGRA texture
+       |     -> ObsVideoPresenter::render() -> gs_texture_open_shared() -> obs_source_draw()
+       |
+       +-> [Fallback: CPU / Software Decode]
+             NV12 / I420 / P010 / YUV420P10LE -> BGRA dynamic gs_texture_t upload -> obs_source_draw()
+  -> obs_source_output_audio() (device PTS anchored to OBS monotonic clock + audio_buffer_ms)
+  -> optional throttled localhost raw BGRA bridge (127.0.0.1:8787) -> MLBB Co-Pilot CV
 ```
 
-Apple devices use a separate OBS source and transport path:
+### Apple (`obs_airplay_source`)
 
 ```text
-iPhone/iPad/Mac
-  -> AirPlay/RAOP over LAN
-  -> embedded AirPlayServer receiver from airplay2dll.dll
-  -> decoded YUV420 video and PCM audio callbacks
-  -> obs_source_output_video() in async-unbuffered mode
-  -> obs_source_output_audio()
-  -> OBS scene/output encoder
+iPhone / iPad / Mac (Control Center -> Screen Mirroring)
+  -> AirPlay 2 / RAOP over 5 GHz Wi-Fi, LAN, or session-only USB Reverse Tethering (192.168.137.1)
+  -> Optional per-source Bonjour DNS-SD advertisement (dnssd.dll + deterministic hardware MAC)
+  -> embedded AirPlayServer receiver (airplay2dll.dll v1.2.5 native MSVC)
+  -> outputH264AccessUnit() (Annex B SPS/PPS caching & IDR prepending)
+  -> FFmpeg D3D11VA hardware H.264 decoder (matched to OBS GPU adapter LUID) or software fallback
+  -> ObsVideoPresenter (D3D11 zero-copy shared texture OR CPU fallback) -> obs_source_draw()
+  -> obs_source_output_audio() (PCM stereo/mono)
 ```
 
-## Read-only mode
+## Native D3D11 Zero-Copy GPU Texture Pipeline (`0.5.x` / `1.0.0`)
 
-The plugin must always configure the scrcpy server with control disabled. In command-line terms, this is equivalent to:
+1. **Adapter LUID matching (`src/d3d11-zero-copy.cpp`)**:
+   At source creation inside OBS graphics context (`obs_enter_graphics` / `obs_leave_graphics`), `ObsVideoPresenter::initialize_obs_graphics_info()` checks `gs_get_device_type() == GS_DEVICE_DIRECT3D_11` and queries the `DXGI` adapter `LUID` from `gs_get_device_obj()`. FFmpeg's `AV_HWDEVICE_TYPE_D3D11VA` device is created on that exact adapter so `DXGI` shared texture handles open with zero cross-adapter copies.
+2. **Double-buffered `ID3D11VideoProcessor` blitter**:
+   `D3D11SharedBlitter` blits decoded `NV12` / `P010` hardware texture slices directly on the GPU into a double-buffered `DXGI_FORMAT_B8G8R8A8_UNORM` texture created with `D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX`, honoring exact visible-rect cropping (stripping 16-pixel macroblock padding), BT.709/BT.601 matrices, and Full/Studio range metadata.
+3. **OBS graphics-thread import (`src/obs-video-presenter.cpp`)**:
+   Inside OBS's `video_render` callback, `ObsVideoPresenter` opens the published `HANDLE` lazily via `gs_texture_open_shared()`, acquires keyed mutex key `0` via `gs_texture_acquire_sync()`, draws directly with `obs_source_draw()`, and releases sync key `0`.
+4. **Automatic CPU fallback & sparse CV bridge readback**:
+   If OBS runs OpenGL/non-D3D11, `gpu_zero_copy` is unchecked, or a driver refuses `VideoProcessorBlt`, `ObsVideoPresenter` seamlessly falls back to CPU upload. When the optional MLBB Co-Pilot CV bridge is enabled, `av_hwframe_transfer_data()` runs **only** on the throttled bridge frames (1–10 FPS), keeping all other frames 100% zero-copy on the GPU.
 
-```text
---no-control
-```
+## Per-Source AirPlay Interface Binding (`src/airplay-dnssd.cpp`)
 
-The source settings should not expose any control toggle.
+When **Network interface** is set to a specific Windows IPv4 adapter (such as Ethernet, 5 GHz Wi-Fi, or the Apple USB NCM tunnel `192.168.137.1`):
 
-## Video codec choices
+- `airplay-runtime.cpp` derives a deterministic locally-administered unicast MAC address from `(receiver_name, raop_port, airplay_port, interface_id)` and passes it to `airplay2dll.dll` via `MIRRORSIM_HARDWARE_ADDRESS` under a scoped environment lock so multiple AirPlay sources never collide on `deviceid`.
+- `MIRRORSIM_EXTERNAL_DNSSD=1` suppresses `airplay2dll.dll`'s wildcard `kDNSServiceInterfaceIndexAny` registration, and `AirPlayDnssdAdvertiser` registers `_airplay._tcp` and `_raop._tcp` with RFC 6763 wire-encoded TXT records exclusively on the selected `NET_IFINDEX` via Apple's `dnssd.dll`.
 
-scrcpy 4.1 supports:
+## Session-Only iPhone / iPad USB Reverse Tethering (`src/iphone-tether*`)
 
-- `h264`
-- `h265`
-- `av1`
-- `vp8`
-- `vp9`
+- **Read-only discovery**: `IPhoneTetherManager::EnumerateAppleDevices()` enumerates Apple USB composite devices (`VID_05AC`, `PID_1290..12AE` excluding Apple TV) via `CfgMgr32` directly in-process without launching the elevated helper or modifying any driver state.
+- **Target pinning**: Selecting a specific iPhone/iPad sends `START <instance_id>` over `\\.\pipe\obs-airplay-tether`, pinning mode-switching and ICS sharing to that exact USB device.
+- **Stock Apple driver isolation**: `libusb0` stays `SERVICE_DEMAND_START` and detached from all device nodes whenever tethering is disabled or OBS exits. On stop, OBS exit, or crash, the helper disables ICS, sends `SET_MODE 2`, strips `libusb0` from `UpperFilters`, restores stock Apple `Device Parameters` and `AppleLowerFilter`, re-enables PTP, restarts the device node, and exits.
 
-The codec selected here affects the device-side MediaCodec encoder and the USB/TCP transport stream. OBS may still encode the final stream or recording using a different codec in OBS output settings.
+## Read-Only Capture Policy
 
-## Audio quality controls
+- Android `scrcpy-server` is always launched with `control=false` (`--no-control`). No mouse/keyboard input injection is exposed.
+- Apple AirPlay is screen/audio capture only; FairPlay/DRM URL playback callbacks are logged as unsupported no-ops.
 
-scrcpy 4.0/4.1 supports:
+## Live Telemetry & Settings Schema (`src/stream-telemetry.*`)
 
-- `--audio-codec=opus|aac|flac|raw`
-- `--audio-bit-rate=<value>`
-- `--audio-codec-options=<MediaFormat options>`
-
-The OBS source exposes bit rate and audio delay as first-class fields, with codec
-options as an advanced field. The native server protocol has no `audio_buffer`
-option, so the delay is applied to OBS audio timestamps locally.
-
-## Implementation stages
-
-1. OBS source registration and settings UI. Done.
-2. Local capability probing with `scrcpy --list-encoders`. Done.
-3. ADB tunnel/session startup matching scrcpy 4.0 and 4.1. Done for USB/selected serial via `adb reverse`; the selected package version is detected and passed to the exact-version server handshake.
-4. Video packet reader and codec header handling. Done.
-5. FFmpeg decode to OBS async video frames. Done with D3D11VA plus threaded software fallback and latest-frame OBS presentation. During measured lag, dependency frames continue decoding while stale presentation is suppressed; multi-second clock discontinuities reconnect at the live edge instead of replaying a stale queue. AV1 prefers dav1d or FFmpeg's native decoder over libaom.
-6. Audio packet reader and FFmpeg decode/resampling to OBS audio frames. Done to 48 kHz stereo S16 on the same device PTS timeline as decoded video, with stale-audio dropping and configurable timestamp delay. OBS therefore applies one timing adjustment to both streams instead of reconciling independent wall-clock and media-clock timestamps.
-7. Reconnect handling and device switching. Done: the runtime verifies the selected device and reconnects dropped sessions with exponential backoff capped at 60 seconds, without restarting the global ADB daemon. A three-second first-frame watchdog also reconnects sessions whose sockets open but whose decoder never produces startup video.
-8. Installer/package layout for OBS Studio on Windows. Done for the global OBS plugin install with the full shared FFmpeg runtime required by D3D11VA.
-9. Optional local MLBB CoPilot frame bridge. Done as a throttled decoded-frame HTTP publisher; crop-specific transport and shared memory remain future optimizations.
-
-## Apple AirPlay source
-
-The plugin also registers `Apple AirPlay Source` with source id
-`obs_airplay_source`. It dynamically loads `airplay2dll.dll` (AirPlayServer
-v1.2.5 pure native MSVC build), starts headless streaming via
-`fgServerStartHeadless()` (or fallback `fgServerStart()`), and implements the
-13-method `IAirServerCallback` interface.
-
-Video delivery uses a dual-path architecture:
-1. **Headless H.264 Access Units**: `outputH264AccessUnit()` delivers raw NAL units.
-   Annex B SPS (type 7) and PPS (type 8) parameter sets are cached and prepended to
-   incoming keyframes (IDR slices) to prevent decoder state resets and `AVERROR_INVALIDDATA`
-   rejections. Frames are decoded in OBS via low-latency `libavcodec` software decoding
-   and published to `obs_source_output_video()`.
-2. **Decoded Frame Fallback**: `outputVideo()` packs strided I420 planes into a
-   contiguous memory buffer before invoking `obs_source_output_video()`, eliminating
-   access violation crashes in `obs.dll!copy_frame_data_plane`.
-
-The runtime uses Windows BCrypt and native MSVC threading, completely eliminating
-legacy `msys-2.0.dll` TLS conflict crashes. The DLL handle remains resident across
-source restarts to prevent worker thread teardown races. Enabled sources start
-automatically on OBS scene load without requiring deferred startup workarounds.
-
-This source is screen/audio capture only. AirPlay media URL playback callbacks
-are no-ops and are logged as unsupported.
+Both sources publish a thread-safe `StreamTelemetrySnapshot` (state, device label, active GPU/CPU path, codec, bind interface, resolution, FPS, decode avg/max ms, PTS drift, rendered/suppressed frames, reconnects, decoder resets, and last recovery reason) displayed on demand in OBS source properties, and persist `settings_schema_version = 1` (see [`docs/settings-schema.md`](settings-schema.md)).

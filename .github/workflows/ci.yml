@@ -47,9 +47,36 @@ jobs:
         shell: pwsh
         run: .\scripts\configure-build.ps1 -Build -Configuration RelWithDebInfo
 
-      - name: Run CTest unit test suite
+      - name: Run CTest integration & unit test suite
         shell: pwsh
         run: ctest --test-dir build -C RelWithDebInfo --output-on-failure
+
+      - name: Verify helper CLI & binary version metadata
+        shell: pwsh
+        run: |
+          $spec = Get-Content -LiteralPath "buildspec.json" -Raw | ConvertFrom-Json
+          $dllVer = (Get-Item "build\RelWithDebInfo\obs-scrcpy-source.dll").VersionInfo.FileVersion
+          $helperVer = (Get-Item "build\RelWithDebInfo\obs-airplay-tether-helper.exe").VersionInfo.FileVersion
+          Write-Host "Plugin DLL FileVersion: $dllVer"
+          Write-Host "Helper EXE FileVersion: $helperVer"
+          if (-not $dllVer.StartsWith($spec.version)) {
+            throw "Plugin DLL version '$dllVer' does not match buildspec version '$($spec.version)'"
+          }
+          if (-not $helperVer.StartsWith($spec.version)) {
+            throw "Helper EXE version '$helperVer' does not match buildspec version '$($spec.version)'"
+          }
+          $statusJson = & "build\RelWithDebInfo\obs-airplay-tether-helper.exe" --status | Out-String
+          Write-Host "Helper --status: $($statusJson.Trim())"
+          $statusObj = $statusJson | ConvertFrom-Json
+          if ($null -eq $statusObj.active) {
+            throw "Helper --status did not return valid JSON status payload"
+          }
+          $devicesJson = & "build\RelWithDebInfo\obs-airplay-tether-helper.exe" --devices | Out-String
+          Write-Host "Helper --devices: $($devicesJson.Trim())"
+          $devicesObj = $devicesJson | ConvertFrom-Json
+          if ($null -eq $devicesObj.devices) {
+            throw "Helper --devices did not return valid JSON devices payload"
+          }
 
       - name: Upload compiled plugin binaries
         uses: actions/upload-artifact@v4

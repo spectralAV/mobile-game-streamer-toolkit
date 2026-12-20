@@ -24,6 +24,10 @@
 
 .PARAMETER OutputDir
     Custom output directory for release artifacts. Defaults to <repoRoot>\release.
+
+.PARAMETER Sign
+    Sign staged binaries (plugin DLL, tether helper, prerequisite script) and the final Inno Setup
+    installer using scripts\sign-artifacts.ps1 (Authenticode SHA-256 + RFC 3161 timestamp).
 #>
 
 param(
@@ -37,7 +41,15 @@ param(
     [string]$AirPlayRuntimeDir = "",
     [string]$FfmpegRuntimeDir = "",
     [string]$LibusbRuntimeDir = "",
-    [string]$AppleRedistDir = ""
+    [string]$AppleRedistDir = "",
+    [switch]$Sign,
+    [string]$CertificatePath = $env:CODESIGN_PFX_PATH,
+    [string]$CertificateBase64 = $env:CODESIGN_PFX_BASE64,
+    [string]$CertificatePassword = $env:CODESIGN_PFX_PASSWORD,
+    [string]$CertificateThumbprint = $env:CODESIGN_CERT_THUMBPRINT,
+    [string]$CertificateSubject = $env:CODESIGN_CERT_SUBJECT,
+    [string]$TimestampUrl = "http://timestamp.digicert.com",
+    [switch]$CreateDevCert
 )
 
 $ErrorActionPreference = "Stop"
@@ -208,7 +220,45 @@ if (Test-Path -LiteralPath $instructionsPath) {
     Copy-Item -LiteralPath $instructionsPath -Destination (Join-Path $stagingDir "README-INSTALL.txt") -Force
 }
 
+$shouldSign = $Sign.IsPresent -or $CreateDevCert.IsPresent -or
+    (-not [string]::IsNullOrWhiteSpace($CertificatePath)) -or
+    (-not [string]::IsNullOrWhiteSpace($CertificateBase64)) -or
+    (-not [string]::IsNullOrWhiteSpace($CertificateThumbprint)) -or
+    (-not [string]::IsNullOrWhiteSpace($CertificateSubject))
+
+function Invoke-CodeSigning {
+    param([string[]]$TargetFiles)
+
+    $signScript = Join-Path $PSScriptRoot "sign-artifacts.ps1"
+    if (-not (Test-Path -LiteralPath $signScript)) {
+        throw "Signing helper script not found: $signScript"
+    }
+
+    $signParams = @{
+        Files        = $TargetFiles
+        TimestampUrl = $TimestampUrl
+    }
+    if ($CertificatePath) { $signParams["CertificatePath"] = $CertificatePath }
+    if ($CertificateBase64) { $signParams["CertificateBase64"] = $CertificateBase64 }
+    if ($CertificatePassword) { $signParams["CertificatePassword"] = $CertificatePassword }
+    if ($CertificateThumbprint) { $signParams["CertificateThumbprint"] = $CertificateThumbprint }
+    if ($CertificateSubject) { $signParams["CertificateSubject"] = $CertificateSubject }
+    if ($CreateDevCert) { $signParams["CreateDevCert"] = $true }
+
+    & $signScript @signParams
+}
+
 Write-Host "      Staging complete." -ForegroundColor Green
+
+if ($shouldSign) {
+    Write-Host "`n[2b/5] Authenticode signing staged plugin binaries..." -ForegroundColor Yellow
+    $stagedSignTargets = @(
+        (Join-Path $stagingPlugins "$productName.dll"),
+        (Join-Path $stagingPlugins "obs-airplay-tether-helper.exe"),
+        (Join-Path $stagingRedist "setup-prerequisites.ps1")
+    )
+    Invoke-CodeSigning -TargetFiles $stagedSignTargets
+}
 
 # Find Inno Setup compiler
 $isccPath = $null
@@ -258,6 +308,10 @@ if (-not $SkipInstaller) {
 
     if ($LASTEXITCODE -ne 0) {
         throw "ISCC compilation failed with code $LASTEXITCODE"
+    }
+    if ($shouldSign) {
+        Write-Host "      Authenticode signing installer executable..." -ForegroundColor Yellow
+        Invoke-CodeSigning -TargetFiles @((Join-Path $OutputDir "$installerName.exe"))
     }
     Write-Host "      Installer created successfully: $OutputDir\$installerName.exe" -ForegroundColor Green
 } else {

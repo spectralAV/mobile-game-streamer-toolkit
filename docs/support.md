@@ -4,9 +4,9 @@ When opening a [GitHub Issue](https://github.com/spectralAV/mobile-game-streamer
 
 ## What To Include
 
-1. **Plugin version** (e.g., `v0.3.9` installer, portable ZIP, or git commit SHA).
+1. **Plugin version** (e.g., `v1.0.0` installer, portable ZIP, or git commit SHA).
 2. **Windows & OBS Studio version** (e.g., Windows 11 24H2, OBS Studio 32.1.2 x64).
-3. **GPU model** (NVIDIA, AMD, or Intel — relevant for `D3D11VA` hardware decoding).
+3. **GPU model & Diagnostics line** (click **Refresh diagnostics** in source properties and copy the `Diagnostics:` readout, which shows whether `D3D11 Zero-Copy GPU` or CPU fallback is active).
 4. **Mobile device & OS version** (e.g., Pixel 10 Pro Android 16, iPhone 15 Pro iOS 18.4, iPad 7th Gen iPadOS 18.7).
 5. **Transport mode** (Android USB, Android TCP/IP, AirPlay Wi-Fi, or AirPlay + iPhone / iPad USB Reverse Tethering).
 
@@ -16,11 +16,12 @@ When opening a [GitHub Issue](https://github.com/spectralAV/mobile-game-streamer
 - **Installer Prerequisite Log**: `%TEMP%\obs-scrcpy-source-prereqs.log`
 - **USB Reverse Tethering Helper Log**: `%APPDATA%\obs-studio\plugin_config\obs-scrcpy-source\tether_helper.log`
 
-Quick PowerShell service check for AirPlay & iPhone USB Reverse Tethering:
+Quick PowerShell check for AirPlay services & connected Apple USB devices:
 
 ```powershell
 Get-Service "Bonjour Service", "Apple Mobile Device Service", "libusb0" -ErrorAction SilentlyContinue |
     Select-Object Name, Status, StartType
+& "C:\Program Files\obs-studio\obs-plugins\64bit\obs-airplay-tether-helper.exe" --devices | Out-String
 ```
 
 Quick Android ADB & `scrcpy` check:

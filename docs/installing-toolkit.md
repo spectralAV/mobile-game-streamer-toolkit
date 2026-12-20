@@ -5,11 +5,11 @@ This guide covers installing `obs-scrcpy-source` on Windows 10/11 (64-bit) with 
 ## 1. Standalone Windows Installer (Recommended)
 
 1. Close **OBS Studio** (`obs64.exe`) and any standalone `scrcpy.exe` windows.
-2. Download `obs-scrcpy-source-0.3.9-windows-x64-Installer.exe` from [GitHub Releases](https://github.com/spectralAV/mobile-game-streamer-toolkit/releases/latest).
+2. Download `obs-scrcpy-source-1.0.0-windows-x64-Installer.exe` from [GitHub Releases](https://github.com/spectralAV/mobile-game-streamer-toolkit/releases/latest).
 3. Run the installer as Administrator:
-   - The wizard automatically locates your OBS Studio installation directory (e.g., `C:\Program Files\obs-studio`).
+   - The multi-language wizard automatically locates your OBS Studio installation directory (e.g., `C:\Program Files\obs-studio`).
    - Keep **Full Out-of-the-Box Installation** selected to install:
-     - Core OBS plugin (`obs-scrcpy-source.dll`) + FFmpeg 8.0.1 `D3D11VA` hardware-decoding runtime
+     - Core OBS plugin (`obs-scrcpy-source.dll`) + FFmpeg 8.0.1 `D3D11VA` / zero-copy GPU runtime + 10-language locale pack
      - `scrcpy 4.1` runtime & Android `adb` tools (`C:\Program Files\scrcpy\4.1`)
      - Apple AirPlay 2 receiver runtime & USB Reverse Tethering helper
      - **Apple Bonjour Service v3.1** (skipped automatically if an equal/newer version is already installed)
@@ -19,7 +19,7 @@ This guide covers installing `obs-scrcpy-source` on Windows 10/11 (64-bit) with 
 
 ## 2. Portable ZIP Installation
 
-1. Download `obs-scrcpy-source-0.3.9-windows-x64.zip` from [GitHub Releases](https://github.com/spectralAV/mobile-game-streamer-toolkit/releases/latest).
+1. Download `obs-scrcpy-source-1.0.0-windows-x64.zip` from [GitHub Releases](https://github.com/spectralAV/mobile-game-streamer-toolkit/releases/latest).
 2. Extract `obs-plugins\` and `data\` into your portable OBS Studio root folder.
 3. Extract `scrcpy-4.1\` to `C:\Program Files\scrcpy\4.1` (or point the source's **scrcpy executable** path to your extracted `scrcpy.exe`).
 4. Optional (for AirPlay & iPhone / iPad USB Reverse Tethering on a fresh PC): run `redist\setup-prerequisites.ps1` from an elevated PowerShell prompt to install Bonjour, Apple USB/NCM drivers, and firewall rules.
@@ -87,7 +87,8 @@ Unlike capture cards or Android `scrcpy`, Apple devices **never** start streamin
 2. In OBS Studio, open **Apple AirPlay Source** properties and check **both**:
    - **Enable AirPlay receiver**
    - **Enable iPhone / iPad USB Reverse Tethering (Zero-Lag / Direct Cable)**
-3. Wait 3–5 seconds (click **Refresh USB Status** to confirm status is **`Active`** — your iPhone or iPad now uses a private direct USB Ethernet link to your PC).
+   *(If multiple Apple devices are connected, pick your target iPhone/iPad under **USB Reverse Tethering target device** and optionally bind **Network interface** to the Apple USB Ethernet adapter.)*
+3. Wait 3–5 seconds (click **Refresh USB devices & status** to confirm status is **`Active`** — your iPhone or iPad now uses a private direct USB Ethernet link to your PC).
 4. **Start Screen Mirroring on your iPhone / iPad**: Even over USB cable, **swipe down from the top-right corner** of your iPhone or iPad *(or swipe up from the bottom edge on Home-button models)* to open **Control Center (quick settings bar)** -> tap **Screen Mirroring** (two overlapping rectangles) -> select **`OBS AirPlay`**.
 5. **When finished**: Open **Control Center -> Screen Mirroring -> Stop Mirroring**. Whenever you uncheck **Enable iPhone / iPad USB Reverse Tethering** or close OBS Studio, your device automatically reverts to **100% stock Apple USB drivers** (Windows Photos, File Explorer, iTunes, and Apple Devices work normally).
 

@@ -6,8 +6,8 @@
 #include <windows.h>
 #include <shellapi.h>
 #include <chrono>
-#include <thread>
 #include <sstream>
+#include <thread>
 
 namespace {
 
@@ -29,24 +29,33 @@ bool IsElevated()
 
 std::string ExtractJsonField(const std::string &json, const std::string &key)
 {
-  std::string pattern = "\"" + key + "\":\"";
-  size_t pos = json.find(pattern);
-  if (pos != std::string::npos) {
-    size_t start = pos + pattern.size();
-    size_t end = json.find("\"", start);
-    if (end != std::string::npos) {
-      return json.substr(start, end - start);
-    }
+  const std::string pattern = "\"" + key + "\":\"";
+  const size_t pos = json.find(pattern);
+  if (pos == std::string::npos) {
+    return "";
   }
-  return "";
+  const size_t start = pos + pattern.size();
+  std::string raw;
+  for (size_t i = start; i < json.size(); ++i) {
+    if (json[i] == '\\' && i + 1 < json.size()) {
+      raw.push_back(json[i]);
+      raw.push_back(json[++i]);
+      continue;
+    }
+    if (json[i] == '"') {
+      break;
+    }
+    raw.push_back(json[i]);
+  }
+  return UnescapeJsonString(raw);
 }
 
 uint64_t ExtractJsonUint64(const std::string &json, const std::string &key)
 {
-  std::string pattern = "\"" + key + "\":";
-  size_t pos = json.find(pattern);
+  const std::string pattern = "\"" + key + "\":";
+  const size_t pos = json.find(pattern);
   if (pos != std::string::npos) {
-    size_t start = pos + pattern.size();
+    const size_t start = pos + pattern.size();
     char *endPtr = nullptr;
     return strtoull(json.c_str() + start, &endPtr, 10);
   }
@@ -55,10 +64,10 @@ uint64_t ExtractJsonUint64(const std::string &json, const std::string &key)
 
 bool ExtractJsonBool(const std::string &json, const std::string &key)
 {
-  std::string pattern = "\"" + key + "\":";
-  size_t pos = json.find(pattern);
+  const std::string pattern = "\"" + key + "\":";
+  const size_t pos = json.find(pattern);
   if (pos != std::string::npos) {
-    size_t start = pos + pattern.size();
+    const size_t start = pos + pattern.size();
     return json.compare(start, 4, "true") == 0;
   }
   return false;
@@ -71,6 +80,8 @@ IPhoneTetherStatus ParseStatusJson(const std::string &json)
   st.connecting = ExtractJsonBool(json, "connecting");
   st.state_text = ExtractJsonField(json, "state");
   st.phone_name = ExtractJsonField(json, "phone");
+  st.phone_id = ExtractJsonField(json, "phone_id");
+  st.target_device_id = ExtractJsonField(json, "target_id");
   st.adapter_name = ExtractJsonField(json, "adapter");
   st.uplink_name = ExtractJsonField(json, "uplink");
   st.leased_ip = ExtractJsonField(json, "ip");
@@ -79,6 +90,8 @@ IPhoneTetherStatus ParseStatusJson(const std::string &json)
   st.tx_bytes = ExtractJsonUint64(json, "tx_mb") * 1024 * 1024;
   st.rx_speed_kbps = (uint32_t)ExtractJsonUint64(json, "rx_kbps");
   st.tx_speed_kbps = (uint32_t)ExtractJsonUint64(json, "tx_kbps");
+  st.mode_switch_attempts = (uint32_t)ExtractJsonUint64(json, "switches");
+  st.recovery_count = (uint32_t)ExtractJsonUint64(json, "recoveries");
   return st;
 }
 
@@ -90,19 +103,20 @@ IPhoneTetherClient &IPhoneTetherClient::Instance()
   return instance;
 }
 
+std::vector<AppleUsbDeviceInfo> IPhoneTetherClient::EnumerateAppleDevices()
+{
+  return IPhoneTetherManager::EnumerateAppleDevices();
+}
+
 IPhoneTetherClient::IPhoneTetherClient()
 {
-  // If running in an elevated process, we can execute directly
   if (IsElevated()) {
     use_in_process_ = true;
     in_process_manager_ = std::make_unique<IPhoneTetherManager>();
   }
 }
 
-IPhoneTetherClient::~IPhoneTetherClient()
-{
-  OnObsShutdown();
-}
+IPhoneTetherClient::~IPhoneTetherClient() { OnObsShutdown(); }
 
 void IPhoneTetherClient::OnObsShutdown()
 {
@@ -117,9 +131,8 @@ void IPhoneTetherClient::OnObsShutdown()
     return;
   }
 
-  // If helper pipe exists (even if tethering was stopped earlier in this OBS session),
-  // send EXIT without launching a new helper so stock Apple drivers are restored and no process lingers.
-  if ((pipe_handle_ && pipe_handle_ != INVALID_HANDLE_VALUE) || WaitNamedPipeW(kPipeName, 50)) {
+  if ((pipe_handle_ && pipe_handle_ != INVALID_HANDLE_VALUE) ||
+      WaitNamedPipeW(kPipeName, 50)) {
     std::string resp, err;
     SendPipeCommand("EXIT", false, resp, err);
   }
@@ -133,14 +146,14 @@ void IPhoneTetherClient::OnObsShutdown()
 
 bool IPhoneTetherClient::LaunchHelperElevated()
 {
-  // First attempt: trigger scheduled task with highest privilege (no UAC prompt!)
   STARTUPINFOW si = {sizeof(si)};
   PROCESS_INFORMATION pi = {};
-  wchar_t cmdSchtasks[] = L"schtasks.exe /run /tn \"OBS-AirPlay-Tether-Helper\"";
-  if (CreateProcessW(nullptr, cmdSchtasks, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+  wchar_t cmdSchtasks[] =
+      L"schtasks.exe /run /tn \"OBS-AirPlay-Tether-Helper\"";
+  if (CreateProcessW(nullptr, cmdSchtasks, nullptr, nullptr, FALSE,
+                     CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
     CloseHandle(pi.hProcess);
     CloseHandle(pi.hThread);
-    // Wait for helper to start and open pipe
     for (int i = 0; i < 15; ++i) {
       std::this_thread::sleep_for(std::chrono::milliseconds(200));
       if (WaitNamedPipeW(kPipeName, 200)) {
@@ -149,26 +162,29 @@ bool IPhoneTetherClient::LaunchHelperElevated()
     }
   }
 
-  // Second attempt: Find helper executable and launch via ShellExecute with runas
   std::vector<std::wstring> candidates;
-
   wchar_t modPath[MAX_PATH] = {0};
   HMODULE hMod = nullptr;
-  GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+  GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                         GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                      (LPCWSTR)&IsElevated, &hMod);
   if (hMod && GetModuleFileNameW(hMod, modPath, MAX_PATH)) {
     wchar_t *lastSlash = wcsrchr(modPath, L'\\');
     if (lastSlash) {
       *(lastSlash + 1) = L'\0';
-      candidates.push_back(std::wstring(modPath) + L"obs-airplay-tether-helper.exe");
+      candidates.push_back(std::wstring(modPath) +
+                           L"obs-airplay-tether-helper.exe");
     }
   }
 
-  candidates.push_back(L"C:\\Program Files\\obs-studio\\obs-plugins\\64bit\\obs-airplay-tether-helper.exe");
+  candidates.push_back(
+      L"C:\\Program Files\\obs-studio\\obs-plugins\\64bit\\obs-airplay-tether-helper.exe");
 
   wchar_t appdata[MAX_PATH] = {0};
   if (GetEnvironmentVariableW(L"APPDATA", appdata, MAX_PATH)) {
-    candidates.push_back(std::wstring(appdata) + L"\\obs-studio\\plugins\\obs-scrcpy-source\\bin\\64bit\\obs-airplay-tether-helper.exe");
+    candidates.push_back(
+        std::wstring(appdata) +
+        L"\\obs-studio\\plugins\\obs-scrcpy-source\\bin\\64bit\\obs-airplay-tether-helper.exe");
   }
 
   for (const auto &helperPath : candidates) {
@@ -194,34 +210,26 @@ bool IPhoneTetherClient::LaunchHelperElevated()
   return false;
 }
 
-bool IPhoneTetherClient::EnsureConnected(bool allow_launch, std::string &error_msg)
+bool IPhoneTetherClient::EnsureConnected(bool allow_launch,
+                                         std::string &error_msg)
 {
   if (pipe_handle_ && pipe_handle_ != INVALID_HANDLE_VALUE) {
     return true;
   }
 
-  // Try to connect to existing pipe
   if (!WaitNamedPipeW(kPipeName, 50)) {
     if (!allow_launch) {
       error_msg = "Tethering helper is idle";
       return false;
     }
-    // Only launch elevated helper when user explicitly enables USB Reverse Tethering
     if (!LaunchHelperElevated()) {
       error_msg = "Could not launch elevated reverse tethering helper service";
       return false;
     }
   }
 
-  HANDLE h = CreateFileW(
-      kPipeName,
-      GENERIC_READ | GENERIC_WRITE,
-      0,
-      nullptr,
-      OPEN_EXISTING,
-      0,
-      nullptr);
-
+  HANDLE h = CreateFileW(kPipeName, GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                         OPEN_EXISTING, 0, nullptr);
   if (h == INVALID_HANDLE_VALUE) {
     error_msg = "Failed to connect to tethering helper pipe";
     return false;
@@ -233,7 +241,10 @@ bool IPhoneTetherClient::EnsureConnected(bool allow_launch, std::string &error_m
   return true;
 }
 
-bool IPhoneTetherClient::SendPipeCommand(const std::string &cmd, bool allow_launch, std::string &response, std::string &error_msg)
+bool IPhoneTetherClient::SendPipeCommand(const std::string &cmd,
+                                         bool allow_launch,
+                                         std::string &response,
+                                         std::string &error_msg)
 {
   if (!EnsureConnected(allow_launch, error_msg)) {
     return false;
@@ -249,7 +260,7 @@ bool IPhoneTetherClient::SendPipeCommand(const std::string &cmd, bool allow_laun
     return false;
   }
 
-  char buf[2048] = {0};
+  char buf[4096] = {0};
   DWORD readBytes = 0;
   if (!ReadFile(h, buf, sizeof(buf) - 1, &readBytes, nullptr)) {
     CloseHandle(h);
@@ -265,25 +276,33 @@ bool IPhoneTetherClient::SendPipeCommand(const std::string &cmd, bool allow_laun
 
 bool IPhoneTetherClient::StartTethering(std::string &error_msg)
 {
+  return StartTethering("", error_msg);
+}
+
+bool IPhoneTetherClient::StartTethering(const std::string &target_device_id,
+                                        std::string &error_msg)
+{
   std::lock_guard<std::mutex> lock(mutex_);
 
   if (use_in_process_ && in_process_manager_) {
+    in_process_manager_->SetTargetDevice(target_device_id);
     bool ok = in_process_manager_->StartShare(error_msg);
     is_active_ = ok;
     last_status_ = in_process_manager_->GetStatus();
     return ok;
   }
 
+  std::string cmd = target_device_id.empty()
+                        ? "START"
+                        : ("START " + target_device_id);
   std::string resp;
-  if (!SendPipeCommand("START", true, resp, error_msg)) {
+  if (!SendPipeCommand(cmd, true, resp, error_msg)) {
     is_active_ = false;
     last_status_.state_text = "Error: " + error_msg;
     return false;
   }
 
   last_status_ = ParseStatusJson(resp);
-  // Mark session active whenever START succeeded (including while switching mode / awaiting trust)
-  // so StopTethering / OBS exit always cleans up back to stock Apple drivers.
   is_active_ = true;
   if (!last_status_.error_message.empty()) {
     error_msg = last_status_.error_message;
@@ -302,7 +321,8 @@ bool IPhoneTetherClient::StopTethering(bool full_revert, std::string &error_msg)
     return ok;
   }
 
-  if ((pipe_handle_ && pipe_handle_ != INVALID_HANDLE_VALUE) || WaitNamedPipeW(kPipeName, 50)) {
+  if ((pipe_handle_ && pipe_handle_ != INVALID_HANDLE_VALUE) ||
+      WaitNamedPipeW(kPipeName, 50)) {
     std::string resp;
     SendPipeCommand(full_revert ? "EXIT" : "STOP", false, resp, error_msg);
     if (pipe_handle_ && pipe_handle_ != INVALID_HANDLE_VALUE) {
@@ -327,7 +347,6 @@ IPhoneTetherStatus IPhoneTetherClient::GetStatus()
   }
 
   std::string resp, err;
-  // Never spawn the elevated helper just to read status when tethering is idle
   if (SendPipeCommand("STATUS", false, resp, err)) {
     last_status_ = ParseStatusJson(resp);
     is_active_ = last_status_.active || last_status_.connecting;

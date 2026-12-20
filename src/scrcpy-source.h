@@ -1,6 +1,7 @@
 #pragma once
 
 #include "scrcpy-settings.h"
+#include "stream-telemetry.h"
 
 #include <obs.h>
 
@@ -17,9 +18,11 @@ public:
 
   void update(obs_data_t *settings);
   ScrcpySettings settings_snapshot() const;
+  StreamTelemetrySnapshot telemetry_snapshot() const;
   uint32_t width() const;
   uint32_t height() const;
   void tick(float seconds);
+  void render(gs_effect_t *effect);
   void request_restart();
 
 private:

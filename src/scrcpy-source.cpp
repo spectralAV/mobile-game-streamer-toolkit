@@ -23,6 +23,16 @@ const char *obs_data_get_string_or_default(obs_data_t *data, const char *name,
   return value && value[0] ? value : fallback;
 }
 
+bool obs_data_get_bool_with_default(obs_data_t *data, const char *name,
+                                    bool fallback)
+{
+  if (obs_data_has_user_value(data, name) ||
+      obs_data_has_default_value(data, name)) {
+    return obs_data_get_bool(data, name);
+  }
+  return fallback;
+}
+
 void add_codec_list(obs_properties_t *props, const char *id, const char *text,
                     const char *const *values, size_t count)
 {
@@ -238,7 +248,8 @@ void populate_device_list(obs_property_t *list, const std::string &scrcpy_path,
                           const std::string &selected)
 {
   obs_property_list_clear(list);
-  obs_property_list_add_string(list, "Auto USB device", "");
+  obs_property_list_add_string(
+      list, obs_module_text("ScrcpySource.AutoUsbDevice"), "");
 
   bool selected_found = selected.empty();
   for (const AdbDeviceInfo &device : scan_adb_devices(scrcpy_path)) {
@@ -262,7 +273,7 @@ void populate_encoder_list(obs_property_t *list,
                            const std::string &selected)
 {
   obs_property_list_clear(list);
-  obs_property_list_add_string(list, "Auto", "");
+  obs_property_list_add_string(list, obs_module_text("ScrcpySource.Auto"), "");
 
   bool selected_found = selected.empty();
   for (const EncoderInfo &encoder : encoders) {
@@ -402,6 +413,23 @@ bool restart_stream_clicked(obs_properties_t *, obs_property_t *, void *data)
   return true;
 }
 
+bool refresh_diagnostics_clicked(obs_properties_t *props, obs_property_t *,
+                                 void *data)
+{
+  auto *source = static_cast<ScrcpySource *>(data);
+  obs_property_t *p_diag = obs_properties_get(props, "stream_telemetry");
+  if (p_diag && source) {
+    const std::string summary =
+        format_stream_telemetry_summary(source->telemetry_snapshot());
+    obs_property_set_description(
+        p_diag,
+        (std::string(obs_module_text("ScrcpySource.TelemetryPrefix")) + " " +
+         summary)
+            .c_str());
+  }
+  return true;
+}
+
 bool scrcpy_path_modified(obs_properties_t *props, obs_property_t *,
                           obs_data_t *settings)
 {
@@ -450,8 +478,10 @@ ScrcpySettings read_settings(obs_data_t *data)
   settings.encoder_refresh_minutes = std::clamp(
       static_cast<int32_t>(obs_data_get_int(data, "encoder_refresh_minutes")),
       0, 60);
+  settings.gpu_zero_copy =
+      obs_data_get_bool_with_default(data, "gpu_zero_copy", true);
   settings.show_disconnected_frame =
-      obs_data_get_bool(data, "show_disconnected_frame");
+      obs_data_get_bool_with_default(data, "show_disconnected_frame", true);
 
   settings.audio_codec =
       obs_data_get_string_or_default(data, "audio_codec", "opus");
@@ -483,12 +513,17 @@ ScrcpySettings read_settings(obs_data_t *data)
 ScrcpySource::ScrcpySource(obs_source_t *source)
     : source_(source), runtime_(std::make_unique<ScrcpyRuntime>(source))
 {
-  obs_source_set_async_unbuffered(source_, true);
+  if (runtime_) {
+    runtime_->initialize_obs_graphics();
+  }
 }
 
 ScrcpySource::~ScrcpySource()
 {
   stop();
+  if (runtime_) {
+    runtime_->destroy_obs_resources();
+  }
 }
 
 void ScrcpySource::update(obs_data_t *settings)
@@ -499,6 +534,8 @@ void ScrcpySource::update(obs_data_t *settings)
     ScrcpySettings next_settings = read_settings(settings);
     std::string next_command =
         quote_for_log(build_scrcpy_probe_args(next_settings));
+    next_command += next_settings.gpu_zero_copy ? " gpu_zero_copy=on"
+                                                : " gpu_zero_copy=off";
     next_command += next_settings.cv_bridge_enabled
                         ? " cv_bridge=on cv_bridge_fps=" +
                               std::to_string(next_settings.cv_bridge_fps) +
@@ -524,6 +561,11 @@ ScrcpySettings ScrcpySource::settings_snapshot() const
   return settings_;
 }
 
+StreamTelemetrySnapshot ScrcpySource::telemetry_snapshot() const
+{
+  return runtime_ ? runtime_->telemetry_snapshot() : StreamTelemetrySnapshot{};
+}
+
 uint32_t ScrcpySource::width() const
 {
   return runtime_ ? runtime_->width() : width_;
@@ -532,6 +574,13 @@ uint32_t ScrcpySource::width() const
 uint32_t ScrcpySource::height() const
 {
   return runtime_ ? runtime_->height() : height_;
+}
+
+void ScrcpySource::render(gs_effect_t *effect)
+{
+  if (runtime_) {
+    runtime_->render(effect);
+  }
 }
 
 void ScrcpySource::tick(float)
@@ -565,6 +614,8 @@ void ScrcpySource::stop()
 
 void scrcpy_source_get_defaults(obs_data_t *settings)
 {
+  obs_data_set_default_int(settings, "settings_schema_version",
+                           kToolkitSettingsSchemaVersion);
   obs_data_set_default_string(settings, "scrcpy_path", kDefaultScrcpyPath);
   obs_data_set_default_string(settings, "connection_mode", "usb");
   obs_data_set_default_string(settings, "video_codec", "h264");
@@ -572,6 +623,7 @@ void scrcpy_source_get_defaults(obs_data_t *settings)
   obs_data_set_default_int(settings, "max_size", 0);
   obs_data_set_default_int(settings, "max_fps", 60);
   obs_data_set_default_int(settings, "encoder_refresh_minutes", 0);
+  obs_data_set_default_bool(settings, "gpu_zero_copy", true);
   obs_data_set_default_bool(settings, "show_disconnected_frame", true);
   obs_data_set_default_string(settings, "audio_codec", "opus");
   obs_data_set_default_string(settings, "audio_bit_rate", "128K");
@@ -660,6 +712,8 @@ obs_properties_t *scrcpy_source_get_properties(void *data)
   obs_properties_add_int(
       props, "encoder_refresh_minutes",
       obs_module_text("ScrcpySource.EncoderRefreshMinutes"), 0, 60, 1);
+  obs_properties_add_bool(props, "gpu_zero_copy",
+                          obs_module_text("ScrcpySource.GpuZeroCopy"));
   obs_properties_add_bool(
       props, "show_disconnected_frame",
       obs_module_text("ScrcpySource.ShowDisconnectedFrame"));
@@ -710,6 +764,20 @@ obs_properties_t *scrcpy_source_get_properties(void *data)
   obs_properties_add_int(props, "cv_bridge_max_width",
                          obs_module_text("ScrcpySource.CvBridgeMaxWidth"),
                          0, 4096, 16);
+
+  const std::string diag_summary =
+      source ? format_stream_telemetry_summary(source->telemetry_snapshot())
+             : "Idle";
+  obs_properties_add_text(
+      props, "stream_telemetry",
+      (std::string(obs_module_text("ScrcpySource.TelemetryPrefix")) + " " +
+       diag_summary)
+          .c_str(),
+      OBS_TEXT_INFO);
+  obs_properties_add_button2(
+      props, "refresh_diagnostics",
+      obs_module_text("ScrcpySource.RefreshDiagnostics"),
+      refresh_diagnostics_clicked, data);
 
   populate_encoder_list(video_encoder, {}, "video", settings.video_codec,
                         settings.video_encoder);

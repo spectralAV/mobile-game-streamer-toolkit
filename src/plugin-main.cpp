@@ -1,6 +1,6 @@
 #include "airplay-source.h"
-#include "scrcpy-source.h"
 #include "iphone-tether-client.h"
+#include "scrcpy-source.h"
 
 #include <obs-module.h>
 
@@ -46,6 +46,11 @@ void scrcpy_source_tick(void *data, float seconds)
   static_cast<ScrcpySource *>(data)->tick(seconds);
 }
 
+void scrcpy_source_render(void *data, gs_effect_t *effect)
+{
+  static_cast<ScrcpySource *>(data)->render(effect);
+}
+
 obs_source_info source_info = {};
 obs_source_info airplay_source_info = {};
 
@@ -81,13 +86,18 @@ uint32_t airplay_source_get_height(void *data)
   return static_cast<AirPlaySource *>(data)->height();
 }
 
+void airplay_source_render(void *data, gs_effect_t *effect)
+{
+  static_cast<AirPlaySource *>(data)->render(effect);
+}
+
 } // namespace
 
 bool obs_module_load(void)
 {
   source_info.id = "obs_scrcpy_source";
   source_info.type = OBS_SOURCE_TYPE_INPUT;
-  source_info.output_flags = OBS_SOURCE_ASYNC_VIDEO | OBS_SOURCE_AUDIO;
+  source_info.output_flags = OBS_SOURCE_VIDEO | OBS_SOURCE_AUDIO;
   source_info.get_name = scrcpy_source_get_name;
   source_info.create = scrcpy_source_create;
   source_info.destroy = scrcpy_source_destroy;
@@ -97,11 +107,13 @@ bool obs_module_load(void)
   source_info.get_properties = scrcpy_source_get_properties;
   source_info.update = scrcpy_source_update;
   source_info.video_tick = scrcpy_source_tick;
+  source_info.video_render = scrcpy_source_render;
 
   obs_register_source(&source_info);
+
   airplay_source_info.id = "obs_airplay_source";
   airplay_source_info.type = OBS_SOURCE_TYPE_INPUT;
-  airplay_source_info.output_flags = OBS_SOURCE_ASYNC_VIDEO | OBS_SOURCE_AUDIO;
+  airplay_source_info.output_flags = OBS_SOURCE_VIDEO | OBS_SOURCE_AUDIO;
   airplay_source_info.get_name = airplay_source_get_name;
   airplay_source_info.create = airplay_source_create;
   airplay_source_info.destroy = airplay_source_destroy;
@@ -110,10 +122,11 @@ bool obs_module_load(void)
   airplay_source_info.get_defaults = airplay_source_get_defaults;
   airplay_source_info.get_properties = airplay_source_get_properties;
   airplay_source_info.update = airplay_source_update;
+  airplay_source_info.video_render = airplay_source_render;
 
   obs_register_source(&airplay_source_info);
   blog(LOG_INFO,
-       "[obs-scrcpy-source] loaded (scrcpy source + AirPlay source)");
+       "[obs-scrcpy-source] v1.0.0 loaded (scrcpy source + AirPlay source, D3D11 zero-copy enabled)");
   return true;
 }
 
