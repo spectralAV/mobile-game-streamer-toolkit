@@ -35,7 +35,7 @@
   },
   "name": "obs-scrcpy-source",
   "displayName": "OBS scrcpy Source",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "author": "spectralAV",
   "website": "https://github.com/spectralAV/mobile-game-streamer-toolkit",
   "email": "git@spectralav.eu"

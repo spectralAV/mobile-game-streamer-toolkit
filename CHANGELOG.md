@@ -4,6 +4,16 @@ All notable changes to **Mobile Game Streamer Toolkit (`obs-scrcpy-source`)** ar
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.1] - 2026-12-21
+
+### Fixed
+- **Critical iPhone / iPad USB Reverse Tethering Fixes**:
+  - **Session-only `usbccgp.sys` CDC Union Enumerator**: Added dynamic session-only `EnumeratorClass` (`02 00 00`), `EnumeratorFlag` (`1`), and `CdcFlags` (`0x00010001`) configuration in the Apple composite device's Driver Software Key (`Control\Class\<Driver>`) during active reverse tethering (matching Microsoft inbox `wmbclass_wmc_union.inf`) so Windows groups Config 5's `MI_04` (Control) + `MI_05` (Data) interfaces via CDC Union descriptors into `CDC_0D&MI_04` (`UsbNcm Host Device`) instead of splitting them into orphaned interfaces with Code 10 (`STATUS_DEVICE_FEATURE_NOT_SUPPORTED`). All three values are automatically deleted on `StopShare()` / OBS exit alongside `libusb0` detachment so Apple drivers return to 100% stock defaults.
+  - **Removed destructive composite restart during Config 5 enumeration**: Removed the 4-second `RestartDeviceNode()` call in `MonitorLoop()` and guarded `PerformModeSwitch()` with a USB `GET_CONFIGURATION` + `CDC_0D` union check so active Config 5 enumeration and first-time `usbncm.inf` binding are never aborted or reverted back to Config 3 (`nCfg=4`).
+  - **Config index & `MI_04` adapter selection**: Fixed `PerformModeSwitch()` scanning with `bNumConfigurations >= 5` via `SelectAppleNcmConfigIndex()` so stock 4-config Personal Hotspot interfaces never downgrade `OriginalConfigurationValue` from `4` to `2`, and prioritized `MI_04` Reverse Tethering over `MI_02` Personal Hotspot in `FindNcmAdapter()` via `ComputeAppleNcmAdapterScore()`.
+- **Installer Upgrade File Lock Fix**: Added `adb.exe` process cleanup in `installer/obs-scrcpy-source.iss` (`PrepareToInstall`) so upgrading over an existing installation no longer fails with `DeleteFile failed; code 5` on `C:\Program Files\scrcpy\4.1\adb.exe`.
+- Added unit regression coverage for `SelectAppleNcmConfigIndex()`, `BuildDriverSoftwareClassKeyPath()`, and `ComputeAppleNcmAdapterScore()` in `tests/tether-protocol-and-schema-test.cpp`.
+
 ## [1.0.0] - 2026-12-20
 
 First stable production release delivering every milestone from the `1.0.0` roadmap (`0.4.x`, `0.5.x`, `0.8.x`, and `1.0.0`).

@@ -2,7 +2,7 @@
 ; High-performance native Android scrcpy & Apple AirPlay input sources for OBS Studio
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.0.0"
+  #define MyAppVersion "1.0.1"
 #endif
 
 #ifndef MyAppName
@@ -317,9 +317,13 @@ begin
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  ResultCode: Integer;
 begin
   Result := '';
   StopTetherHelper(False);
+  // Stop background adb.exe daemon so C:\Program Files\scrcpy\4.1\adb.exe can be updated cleanly
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM adb.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);

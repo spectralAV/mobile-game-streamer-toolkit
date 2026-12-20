@@ -42,6 +42,64 @@ int main() {
     return 1;
   }
 
+  // 1b. Apple CDC-NCM config index selection regression tests
+  if (!require(SelectAppleNcmConfigIndex(4, {2, 3}) == 4,
+               "stock 4-config iPhone with CDC-NCM at index 2/3 must keep kNcmIndex=4") ||
+      !require(SelectAppleNcmConfigIndex(4, {}) == 4,
+               "stock 4-config device with no NCM must select kNcmIndex=4") ||
+      !require(SelectAppleNcmConfigIndex(5, {2, 4}) == 4,
+               "5-config device must pick index 4 (not stock index 2)") ||
+      !require(SelectAppleNcmConfigIndex(6, {2, 5}) == 5,
+               "6-config device with NCM at index 5 must select index 5")) {
+    return 1;
+  }
+
+  // 1c. Driver Software Key path validation for session-only usbccgp CDC Union Enumerator
+  if (!require(BuildDriverSoftwareClassKeyPath(
+                   L"{88bae032-5a81-49f0-bc3d-a4ff138216d6}\\0000") ==
+                   L"SYSTEM\\CurrentControlSet\\Control\\Class\\{88bae032-5a81-49f0-bc3d-a4ff138216d6}\\0000",
+               "valid Apple composite Driver value must resolve under Control\\Class") ||
+      !require(BuildDriverSoftwareClassKeyPath(L"").empty(),
+               "empty Driver value must be rejected") ||
+      !require(BuildDriverSoftwareClassKeyPath(
+                   L"{88bae032-5a81-49f0-bc3d-a4ff138216d6}\\..\\0000")
+                   .empty(),
+               "path traversal in Driver value must be rejected") ||
+      !require(BuildDriverSoftwareClassKeyPath(
+                   L"{88bae032-5a81-49f0-bc3d-a4ff138216d6}\\0000\\extra")
+                   .empty(),
+               "extra nested path in Driver value must be rejected") ||
+      !require(BuildDriverSoftwareClassKeyPath(L"invalid-guid\\0000").empty(),
+               "malformed GUID in Driver value must be rejected") ||
+      !require(BuildDriverSoftwareClassKeyPath(
+                   L"{88bae032-5a81-49f0-bc3d-a4ff138216d6}\\abcd")
+                   .empty(),
+               "non-numeric instance suffix in Driver value must be rejected")) {
+    return 1;
+  }
+
+  // 1d. Apple CDC-NCM adapter priority scoring (MI_04 Reverse Tethering beats MI_02 Hotspot)
+  const int score_mi04_up =
+      ComputeAppleNcmAdapterScore(true, true, true, true, 1);
+  const int score_mi02_usbncm_up =
+      ComputeAppleNcmAdapterScore(true, true, true, false, 9);
+  const int score_mi02_netaapl_up =
+      ComputeAppleNcmAdapterScore(true, true, false, false, 9);
+  const int score_mi04_down =
+      ComputeAppleNcmAdapterScore(true, false, true, true, 1);
+  const int score_wrong_pid_up =
+      ComputeAppleNcmAdapterScore(false, true, true, true, 9);
+  if (!require(score_mi04_up > score_mi02_usbncm_up,
+               "MI_04 Reverse Tethering must outrank MI_02 UsbNcm") ||
+      !require(score_mi02_usbncm_up > score_mi02_netaapl_up,
+               "UsbNcm must outrank Netaapl") ||
+      !require(score_mi02_netaapl_up > score_mi04_down,
+               "Up adapter must outrank Down adapter on same PID") ||
+      !require(score_mi04_down > score_wrong_pid_up,
+               "matching PID must outrank non-matching PID")) {
+    return 1;
+  }
+
   // 2. JSON string escaping & unescaping roundtrip (USB paths with backslashes)
   const std::string raw_path =
       "USB\\VID_05AC&PID_12A8\\00008110-\"quoted\"\tline1\nline2";

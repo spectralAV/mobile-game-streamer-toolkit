@@ -39,6 +39,12 @@ struct IPhoneTetherStatus {
 bool ClassifyAppleUsbInstanceId(const std::string &instance_id,
                                 uint16_t &pid_out, bool &is_ipad_out,
                                 std::string &short_serial_out);
+uint32_t SelectAppleNcmConfigIndex(
+    uint8_t num_configurations,
+    const std::vector<uint8_t> &cdc_ncm_config_indices);
+std::wstring BuildDriverSoftwareClassKeyPath(const std::wstring &driver_value);
+int ComputeAppleNcmAdapterScore(bool matches_pid, bool is_up, bool is_usbncm,
+                                bool is_mi_04, int suffix_num);
 std::string EscapeJsonString(const std::string &raw);
 std::string UnescapeJsonString(const std::string &escaped);
 
@@ -83,7 +89,8 @@ public:
   bool WasActive() const { return was_active_; }
   bool NeedsCleanup() const
   {
-    return monitor_running_.load() || running_ || was_active_ || filter_attached_.load();
+    return monitor_running_.load() || running_ || was_active_ ||
+           filter_attached_.load() || cdc_enumerator_active_.load();
   }
 
 private:
@@ -102,7 +109,10 @@ private:
   bool RestartDeviceNode(const std::wstring &phone_id);
   bool EnsureLibusbFilterAttached(const std::wstring &phone_id);
   bool DetachAllLibusbFilters();
-  void EnablePresentAppleNcmChildren(uint16_t target_pid);
+  bool SetCdcUnionEnumerator(const std::wstring &phone_id, bool enable, bool *changed_out = nullptr);
+  bool ClearAllCdcUnionEnumerators();
+  bool HasPresentAppleCdcUnionChild(uint16_t target_pid);
+  void EnablePresentAppleNcmChildren(uint16_t target_pid, bool disabled_only = false);
   bool PerformModeSwitch(int target_mode, const std::wstring &phone_id, std::string &error_msg);
   bool FindNcmAdapter(std::wstring &adapter_name, std::wstring &adapter_desc, uint32_t &if_index, bool &is_up, uint16_t expected_pid = 0);
   bool FindActiveUplink(std::wstring &uplink_name, uint32_t &uplink_if_index);
@@ -113,6 +123,7 @@ private:
 
   std::atomic<bool> monitor_running_{false};
   std::atomic<bool> filter_attached_{false};
+  std::atomic<bool> cdc_enumerator_active_{false};
   std::thread monitor_thread_;
   mutable std::mutex state_mutex_;
   TetherMonitorState monitor_state_ = TetherMonitorState::Idle;

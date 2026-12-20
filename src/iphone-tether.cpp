@@ -242,6 +242,73 @@ bool ClassifyAppleUsbInstanceId(const std::string &instance_id,
   return true;
 }
 
+uint32_t SelectAppleNcmConfigIndex(
+    uint8_t num_configurations,
+    const std::vector<uint8_t> &cdc_ncm_config_indices)
+{
+  // Stock iPhone/iPad mode exposes 4 configurations (indices 0..3), where
+  // config index 2/3 can already contain a CDC-NCM / Apple Ethernet interface
+  // for Personal Hotspot. SET_MODE 3 adds configuration 5 (0-based index 4)
+  // for USB Reverse Tethering (UsbNcm Host Device / MI_04).
+  // Never downgrade OriginalConfigurationValue below kNcmIndex (4).
+  if (num_configurations < 5) {
+    return kNcmIndex;
+  }
+  uint32_t chosen = kNcmIndex;
+  for (uint8_t idx : cdc_ncm_config_indices) {
+    if (idx >= kNcmIndex && idx < num_configurations) {
+      chosen = idx;
+    }
+  }
+  return chosen;
+}
+
+std::wstring BuildDriverSoftwareClassKeyPath(const std::wstring &driver_value)
+{
+  if (driver_value.empty()) {
+    return {};
+  }
+  if (driver_value.find(L"..") != std::wstring::npos ||
+      driver_value.find(L'/') != std::wstring::npos) {
+    return {};
+  }
+  const size_t slash = driver_value.find(L'\\');
+  if (slash == std::wstring::npos || slash == 0 || slash + 1 >= driver_value.size()) {
+    return {};
+  }
+  // Reject multiple backslashes (must be strictly <ClassGuid>\<InstanceDigits>)
+  if (driver_value.find(L'\\', slash + 1) != std::wstring::npos) {
+    return {};
+  }
+  const std::wstring guid = driver_value.substr(0, slash);
+  const std::wstring instance = driver_value.substr(slash + 1);
+  if (guid.size() != 38 || guid.front() != L'{' || guid.back() != L'}') {
+    return {};
+  }
+  for (size_t i = 1; i + 1 < guid.size(); ++i) {
+    const wchar_t ch = guid[i];
+    const bool is_hyphen_pos = (i == 9 || i == 14 || i == 19 || i == 24);
+    if (is_hyphen_pos) {
+      if (ch != L'-') return {};
+    } else if (!iswxdigit(ch)) {
+      return {};
+    }
+  }
+  for (wchar_t ch : instance) {
+    if (!iswdigit(ch)) {
+      return {};
+    }
+  }
+  return L"SYSTEM\\CurrentControlSet\\Control\\Class\\" + driver_value;
+}
+
+int ComputeAppleNcmAdapterScore(bool matches_pid, bool is_up, bool is_usbncm,
+                                bool is_mi_04, int suffix_num)
+{
+  return (matches_pid ? 50000 : 0) + (is_up ? 10000 : 0) +
+         (is_usbncm ? 5000 : 0) + (is_mi_04 ? 2500 : 0) + suffix_num;
+}
+
 std::string EscapeJsonString(const std::string &raw)
 {
   std::string out;
@@ -391,7 +458,7 @@ IPhoneTetherManager::~IPhoneTetherManager()
   if (monitor_thread_.joinable()) {
     monitor_thread_.join();
   }
-  if (was_active_) {
+  if (was_active_ || filter_attached_.load() || cdc_enumerator_active_.load()) {
     std::string err;
     StopShare(true, err);
   }
@@ -871,6 +938,11 @@ bool IPhoneTetherManager::EnsureLibusbFilterAttached(const std::wstring &phone_i
     RegCloseKey(hParams);
   }
 
+  // 2b. Enable session-only usbccgp CDC Union Enumerator in the composite Driver Software Key BEFORE
+  //     restarting the device node so usbccgp.sys pairs MI_04+MI_05 (and MI_02+MI_03) via CDC Union
+  //     descriptors into UsbNcm-compatible CDC_0D PDOs once SET_MODE 3 activates Config 5.
+  SetCdcUnionEnumerator(phone_id, true);
+
   // 3. Attach libusb0 ONLY to UpperFilters on the composite parent node (Enum\<phone_id>).
   //    NEVER run install-filter.exe, because install-filter.exe also attaches libusb0 to child
   //    interfaces (MI_00 Photos and MI_01 AppleUsbMux) and leaves them permanently modified.
@@ -1129,7 +1201,178 @@ bool IPhoneTetherManager::DetachAllLibusbFilters()
   return any_modified;
 }
 
-void IPhoneTetherManager::EnablePresentAppleNcmChildren(uint16_t target_pid)
+bool IPhoneTetherManager::SetCdcUnionEnumerator(const std::wstring &phone_id, bool enable, bool *changed_out)
+{
+  if (changed_out) {
+    *changed_out = false;
+  }
+  if (phone_id.empty()) {
+    return false;
+  }
+
+  std::wstring enumKeyPath = L"SYSTEM\\CurrentControlSet\\Enum\\" + phone_id;
+  HKEY hEnum = nullptr;
+  if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, enumKeyPath.c_str(), 0, KEY_READ, &hEnum) != ERROR_SUCCESS) {
+    return false;
+  }
+
+  wchar_t driverBuf[256] = {0};
+  DWORD cbDriver = sizeof(driverBuf);
+  DWORD dwType = 0;
+  LSTATUS qStatus = RegQueryValueExW(hEnum, L"Driver", nullptr, &dwType, (LPBYTE)driverBuf, &cbDriver);
+  RegCloseKey(hEnum);
+
+  if (qStatus != ERROR_SUCCESS || (dwType != REG_SZ && dwType != REG_EXPAND_SZ) || !driverBuf[0]) {
+    return false;
+  }
+
+  const std::wstring classKeyPath = BuildDriverSoftwareClassKeyPath(driverBuf);
+  if (classKeyPath.empty()) {
+    LogTether("SetCdcUnionEnumerator: ignoring unexpected Driver value [" + WideToUtf8(driverBuf) +
+              "] for " + WideToUtf8(phone_id));
+    return false;
+  }
+
+  HKEY hClass = nullptr;
+  if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, classKeyPath.c_str(), 0, KEY_READ | KEY_SET_VALUE, &hClass) != ERROR_SUCCESS) {
+    LogTether("SetCdcUnionEnumerator: failed to open " + WideToUtf8(classKeyPath));
+    return false;
+  }
+
+  bool any_changed = false;
+  if (enable) {
+    // Match Microsoft inbox wmbclass_wmc_union.inf so usbccgp.sys invokes CdcEnumerator
+    // for CDC Union functional descriptors (0x24 / 0x06), grouping MI_04+MI_05 into CDC_0D&MI_04
+    // while leaving MI_00 (PTP) and MI_01 (AppleUsbMux) untouched.
+    const BYTE desiredClass[3] = {0x02, 0x00, 0x00};
+    BYTE curClass[16] = {0};
+    DWORD curClassType = 0, curClassSize = sizeof(curClass);
+    if (RegQueryValueExW(hClass, L"EnumeratorClass", nullptr, &curClassType, curClass, &curClassSize) != ERROR_SUCCESS ||
+        curClassType != REG_BINARY || curClassSize != sizeof(desiredClass) ||
+        memcmp(curClass, desiredClass, sizeof(desiredClass)) != 0) {
+      if (RegSetValueExW(hClass, L"EnumeratorClass", 0, REG_BINARY, desiredClass, sizeof(desiredClass)) == ERROR_SUCCESS) {
+        any_changed = true;
+      }
+    }
+
+    const DWORD desiredFlag = 0x00000001u;
+    DWORD curFlag = 0, curFlagType = 0, curFlagSize = sizeof(DWORD);
+    if (RegQueryValueExW(hClass, L"EnumeratorFlag", nullptr, &curFlagType, (LPBYTE)&curFlag, &curFlagSize) != ERROR_SUCCESS ||
+        curFlagType != REG_DWORD || curFlag != desiredFlag) {
+      if (RegSetValueExW(hClass, L"EnumeratorFlag", 0, REG_DWORD, (const BYTE *)&desiredFlag, sizeof(DWORD)) == ERROR_SUCCESS) {
+        any_changed = true;
+      }
+    }
+
+    const DWORD desiredCdcFlags = 0x00010001u;
+    DWORD curCdcFlags = 0, curCdcType = 0, curCdcSize = sizeof(DWORD);
+    if (RegQueryValueExW(hClass, L"CdcFlags", nullptr, &curCdcType, (LPBYTE)&curCdcFlags, &curCdcSize) != ERROR_SUCCESS ||
+        curCdcType != REG_DWORD || curCdcFlags != desiredCdcFlags) {
+      if (RegSetValueExW(hClass, L"CdcFlags", 0, REG_DWORD, (const BYTE *)&desiredCdcFlags, sizeof(DWORD)) == ERROR_SUCCESS) {
+        any_changed = true;
+      }
+    }
+
+    cdc_enumerator_active_ = true;
+    if (any_changed) {
+      LogTether("Enabled session-only usbccgp CDC Union Enumerator (EnumeratorClass=02 00 00, EnumeratorFlag=1, CdcFlags=0x10001) in " +
+                WideToUtf8(classKeyPath) + " for " + WideToUtf8(phone_id));
+    }
+  } else {
+    if (RegDeleteValueW(hClass, L"EnumeratorClass") == ERROR_SUCCESS) {
+      any_changed = true;
+    }
+    if (RegDeleteValueW(hClass, L"EnumeratorFlag") == ERROR_SUCCESS) {
+      any_changed = true;
+    }
+    if (RegDeleteValueW(hClass, L"CdcFlags") == ERROR_SUCCESS) {
+      any_changed = true;
+    }
+    if (any_changed) {
+      LogTether("Removed session-only usbccgp CDC Union Enumerator values from " +
+                WideToUtf8(classKeyPath) + " for " + WideToUtf8(phone_id));
+    }
+  }
+
+  RegCloseKey(hClass);
+  if (changed_out) {
+    *changed_out = any_changed;
+  }
+  return true;
+}
+
+bool IPhoneTetherManager::ClearAllCdcUnionEnumerators()
+{
+  bool any_cleared = false;
+  HKEY hUsb = nullptr;
+  if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Enum\\USB", 0, KEY_READ, &hUsb) != ERROR_SUCCESS) {
+    cdc_enumerator_active_ = false;
+    return false;
+  }
+
+  wchar_t subName[256] = {0};
+  DWORD index = 0;
+  while (RegEnumKeyW(hUsb, index++, subName, 256) == ERROR_SUCCESS) {
+    std::wstring s = subName;
+    if (!IsAppleMobileCompositeId(s)) {
+      continue;
+    }
+    std::wstring devKeyPath = L"SYSTEM\\CurrentControlSet\\Enum\\USB\\" + s;
+    HKEY hDev = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, devKeyPath.c_str(), 0, KEY_READ, &hDev) != ERROR_SUCCESS) {
+      continue;
+    }
+
+    wchar_t instName[256] = {0};
+    DWORD instIdx = 0;
+    while (RegEnumKeyW(hDev, instIdx++, instName, 256) == ERROR_SUCCESS) {
+      std::wstring instId = L"USB\\" + s + L"\\" + instName;
+      bool changed = false;
+      SetCdcUnionEnumerator(instId, false, &changed);
+      if (changed) {
+        any_cleared = true;
+      }
+    }
+    RegCloseKey(hDev);
+  }
+  RegCloseKey(hUsb);
+  cdc_enumerator_active_ = false;
+  return any_cleared;
+}
+
+bool IPhoneTetherManager::HasPresentAppleCdcUnionChild(uint16_t target_pid)
+{
+  ULONG len = 0;
+  if (CM_Get_Device_ID_List_SizeW(&len, L"USB", CM_GETIDLIST_FILTER_ENUMERATOR) != CR_SUCCESS || len <= 1) {
+    return false;
+  }
+
+  std::vector<wchar_t> buffer(len);
+  if (CM_Get_Device_ID_ListW(L"USB", buffer.data(), len, CM_GETIDLIST_FILTER_ENUMERATOR) != CR_SUCCESS) {
+    return false;
+  }
+
+  for (const wchar_t *p = buffer.data(); *p; p += wcslen(p) + 1) {
+    std::wstring s = p;
+    if (!IsAppleMobileChildId(s) || !CaseInsensitiveContains(s, L"CDC_0D")) {
+      continue;
+    }
+    uint16_t pid = 0;
+    if (target_pid != 0 && ExtractUsbPid(s, pid) && pid != target_pid) {
+      continue;
+    }
+    DEVNODE dn = 0;
+    if (CM_Locate_DevNodeW(&dn, (DEVINSTID_W)p, CM_LOCATE_DEVNODE_NORMAL) == CR_SUCCESS) {
+      ULONG st = 0, prob = 0;
+      if (CM_Get_DevNode_Status(&st, &prob, dn, 0) == CR_SUCCESS) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+void IPhoneTetherManager::EnablePresentAppleNcmChildren(uint16_t target_pid, bool disabled_only)
 {
   ULONG len = 0;
   if (CM_Get_Device_ID_List_SizeW(&len, L"USB", CM_GETIDLIST_FILTER_ENUMERATOR) != CR_SUCCESS || len <= 1) {
@@ -1159,11 +1402,16 @@ void IPhoneTetherManager::EnablePresentAppleNcmChildren(uint16_t target_pid)
     DEVNODE dn = 0;
     if (CM_Locate_DevNodeW(&dn, (DEVINSTID_W)p, CM_LOCATE_DEVNODE_NORMAL) == CR_SUCCESS) {
       ULONG st = 0, prob = 0;
-      if (CM_Get_DevNode_Status(&st, &prob, dn, 0) == CR_SUCCESS && ((st & DN_HAS_PROBLEM) || prob != 0)) {
-        LogTether("Enabling NCM child devnode: " + WideToUtf8(s) + " (prob=" + std::to_string(prob) + ")");
-        CM_Enable_DevNode(dn, 0);
-        std::wstring enCmd = L"pnputil.exe /enable-device \"" + s + L"\"";
-        RunHiddenCommand(enCmd);
+      if (CM_Get_DevNode_Status(&st, &prob, dn, 0) == CR_SUCCESS) {
+        const bool should_enable = disabled_only
+            ? (prob == CM_PROB_DISABLED)
+            : ((st & DN_HAS_PROBLEM) || prob != 0);
+        if (should_enable) {
+          LogTether("Enabling NCM child devnode: " + WideToUtf8(s) + " (prob=" + std::to_string(prob) + ")");
+          CM_Enable_DevNode(dn, 0);
+          std::wstring enCmd = L"pnputil.exe /enable-device \"" + s + L"\"";
+          RunHiddenCommand(enCmd);
+        }
       }
     }
   }
@@ -1214,10 +1462,13 @@ bool IPhoneTetherManager::PerformModeSwitch(int target_mode, const std::wstring 
     return false;
   }
 
-  // Detect CDC-NCM config index dynamically if device already exposes >=5 configurations, else default to index 4
-  uint32_t desired_ncm_index = kNcmIndex;
-  if (apple_dev->config && apple_dev->descriptor.bNumConfigurations > 0) {
-    for (uint8_t c = 0; c < apple_dev->descriptor.bNumConfigurations; ++c) {
+  // Detect CDC-NCM config index dynamically ONLY when the device already exposes >=5 configurations
+  // (never downgrade below kNcmIndex=4 in normal 4-configuration mode, where stock Hotspot/Ethernet
+  // interfaces at index 2/3 would otherwise overwrite OriginalConfigurationValue and prevent config 5!).
+  std::vector<uint8_t> cdc_ncm_indices;
+  if (apple_dev->config && apple_dev->descriptor.bNumConfigurations >= 5) {
+    for (uint8_t c = static_cast<uint8_t>(kNcmIndex);
+         c < apple_dev->descriptor.bNumConfigurations; ++c) {
       const struct usb_config_descriptor &cfg = apple_dev->config[c];
       if (!cfg.interface) continue;
       for (uint8_t i = 0; i < cfg.bNumInterfaces; ++i) {
@@ -1226,14 +1477,23 @@ bool IPhoneTetherManager::PerformModeSwitch(int target_mode, const std::wstring 
         for (int a = 0; a < iface.num_altsetting; ++a) {
           if (iface.altsetting[a].bInterfaceClass == 0x02 &&
               iface.altsetting[a].bInterfaceSubClass == 0x0D) {
-            desired_ncm_index = c;
+            cdc_ncm_indices.push_back(c);
           }
         }
       }
     }
   }
+  const uint32_t desired_ncm_index = SelectAppleNcmConfigIndex(
+      apple_dev->descriptor.bNumConfigurations, cdc_ncm_indices);
 
+  bool cdc_enumerator_changed = false;
   if (target_mode == 3 && !phone_id.empty()) {
+    // Guarantee session-only usbccgp CDC Union Enumerator is present in the Driver Software Key
+    // BEFORE SET_MODE 3 triggers USB re-enumeration into Config 5 (even if libusb0 was already attached).
+    SetCdcUnionEnumerator(phone_id, true, &cdc_enumerator_changed);
+    LogTether("Setting USB composite config index: OriginalConfigurationValue=" +
+              std::to_string(desired_ncm_index) + ", AltConfigurationValue=" +
+              std::to_string(kSafeIndex));
     SetRegistryConfigIndex(phone_id, desired_ncm_index, kSafeIndex);
   }
 
@@ -1260,16 +1520,40 @@ bool IPhoneTetherManager::PerformModeSwitch(int target_mode, const std::wstring 
             std::to_string((unsigned char)mode_buf[2]) + "," +
             std::to_string((unsigned char)mode_buf[3]) + "]");
 
-  // If hardware is already in mode 5 (5 configurations exposed), it will not re-enumerate on its own;
-  // restart the composite devnode so usbccgp selects OriginalConfigurationValue=desired_ncm_index immediately!
+  // If hardware is already in 5-config mode, check whether Config 5 is actually active with a
+  // CDC-Union grouped child (CDC_0D). Never call RestartDeviceNode while healthy Config 5 is active,
+  // because restarting the composite parent drops iOS back to Config 3 (nCfg=4).
   if ((mode_buf[0] == 5 || apple_dev->descriptor.bNumConfigurations >= 5) && target_mode == 3) {
+    unsigned char active_cfg = 0;
+    const int cfg_ret = fn_usb_control_msg(
+        handle, 0x80, 0x08, 0, 0, reinterpret_cast<char *>(&active_cfg), 1, 1000);
+    const bool has_cdc_union = HasPresentAppleCdcUnionChild(target_pid);
+    LogTether("Device already exposes 5-config mode: GET_CONFIGURATION ret=" + std::to_string(cfg_ret) +
+              " active_cfg=" + std::to_string((int)active_cfg) +
+              " cdc_changed=" + (cdc_enumerator_changed ? "true" : "false") +
+              " has_cdc_union=" + (has_cdc_union ? "true" : "false"));
+
+    if (cfg_ret == 1 && active_cfg >= 5 && !cdc_enumerator_changed && has_cdc_union) {
+      fn_usb_close(handle);
+      LogTether("Config 5 and CDC-NCM union child already present; enabling NCM child without restarting parent...");
+      EnablePresentAppleNcmChildren(target_pid);
+      return true;
+    }
+
+    // Either EnumeratorClass was just written (usbccgp started without it), active_cfg < 5, or
+    // usbccgp split MI_04/MI_05 without CDC_0D grouping. Drop cleanly to mode 2 via SET_MODE 2 so
+    // the next retry runs SET_MODE 3 from 4-config mode and triggers fresh Config 5 enumeration.
+    char reset_buf[4] = {0};
+    const int reset_ret = fn_usb_control_msg(handle, 0xC0, 0x52, 0, 2, reset_buf, 1, 2000);
     fn_usb_close(handle);
-    if (!phone_id.empty()) {
-      LogTether("Device already exposes CDC-NCM configuration (index " + std::to_string(desired_ncm_index) +
-                "); restarting composite devnode to activate USB Ethernet...");
+    LogTether("Sent SET_MODE 2 (ret=" + std::to_string(reset_ret) +
+              ", byte=" + std::to_string((int)reset_buf[0]) +
+              ") to re-enumerate Config 5 with usbccgp CDC Union Enumerator.");
+    if (reset_ret != 1 && !phone_id.empty()) {
       RestartDeviceNode(phone_id);
     }
-    return true;
+    error_msg = "Re-enumerating Apple USB device with CDC-NCM union support";
+    return false;
   }
 
   // SET_MODE: 0xC0, 0x52, 0, mode, 1 byte
@@ -1306,9 +1590,18 @@ static bool QueryAdaptersAddressesSafe(std::vector<BYTE> &buffer)
   return ret == NO_ERROR;
 }
 
-static bool IsPresentAppleAdapter(const char *adapterGuidName, const std::wstring &desc, uint16_t expected_pid, bool &matches_pid_out)
+static bool IsPresentAppleAdapter(const char *adapterGuidName, const std::wstring &desc, uint16_t expected_pid, bool &matches_pid_out, bool &is_usbncm_out, bool &is_mi_04_out)
 {
   matches_pid_out = false;
+  is_usbncm_out = false;
+  is_mi_04_out = false;
+
+  std::wstring descLower = desc;
+  for (auto &c : descLower) c = towlower(c);
+  if (descLower.find(L"usbncm") != std::wstring::npos ||
+      descLower.find(L"cdc ncm") != std::wstring::npos) {
+    is_usbncm_out = true;
+  }
 
   if (adapterGuidName && *adapterGuidName) {
     std::wstring guidStr;
@@ -1341,6 +1634,11 @@ static bool IsPresentAppleAdapter(const char *adapterGuidName, const std::wstrin
           return false;
         }
 
+        if (CaseInsensitiveContains(pnpStr, L"MI_04")) {
+          is_mi_04_out = true;
+          is_usbncm_out = true;
+        }
+
         uint16_t adapter_pid = 0;
         if (ExtractUsbPid(pnpStr, adapter_pid) && expected_pid != 0 && adapter_pid == expected_pid) {
           matches_pid_out = true;
@@ -1351,8 +1649,6 @@ static bool IsPresentAppleAdapter(const char *adapterGuidName, const std::wstrin
     }
   }
 
-  std::wstring descLower = desc;
-  for (auto &c : descLower) c = towlower(c);
   if (descLower.find(L"apple") != std::wstring::npos) {
     return true;
   }
@@ -1388,12 +1684,13 @@ bool IPhoneTetherManager::FindNcmAdapter(std::wstring &adapter_name, std::wstrin
     std::wstring name = cur->FriendlyName ? cur->FriendlyName : L"";
 
     bool matches_pid = false;
-    if (!IsPresentAppleAdapter(cur->AdapterName, desc, expected_pid, matches_pid)) {
+    bool is_usbncm = false;
+    bool is_mi_04 = false;
+    if (!IsPresentAppleAdapter(cur->AdapterName, desc, expected_pid, matches_pid, is_usbncm, is_mi_04)) {
       continue;
     }
 
     const bool up = (cur->OperStatus == IfOperStatusUp);
-    int candidate_score = (matches_pid ? 50000 : 0) + (up ? 10000 : 0);
     int num = 1;
     size_t last_delim = name.find_last_of(L" #");
     if (last_delim != std::wstring::npos && last_delim + 1 < name.size()) {
@@ -1401,7 +1698,8 @@ bool IPhoneTetherManager::FindNcmAdapter(std::wstring &adapter_name, std::wstrin
         num = std::stoi(name.substr(last_delim + 1));
       } catch (...) {}
     }
-    candidate_score += num;
+    const int candidate_score =
+        ComputeAppleNcmAdapterScore(matches_pid, up, is_usbncm, is_mi_04, num);
 
     if (best_score == -1 || candidate_score > best_score) {
       best_score = candidate_score;
@@ -1919,25 +2217,26 @@ void IPhoneTetherManager::MonitorLoop()
         continue;
       }
 
-      // Allow iPhone/iPad hardware to re-enumerate on USB and Windows PnP to discover the NCM adapter (up to 10 seconds)
-      LogTether("SET_MODE 3 sent. Waiting up to 10s for Apple NCM adapter to enumerate and come Up...");
-      for (int i = 0; i < 20 && monitor_running_; ++i) {
+      // Allow iPhone/iPad hardware to re-enumerate on USB and Windows PnP to install/start UsbNcm (up to 12 seconds).
+      // Never restart the composite parent node while Config 5 is enumerating — doing so drops iOS out of Config 5
+      // back to Config 3 (nCfg=4) and aborts first-time usbncm.inf binding on CDC_0D&MI_04.
+      LogTether("SET_MODE 3 sent. Waiting up to 12s for Apple CDC-NCM (MI_04) adapter to enumerate and come Up...");
+      for (int i = 0; i < 24 && monitor_running_; ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
         if (FindNcmAdapter(ncm_name, ncm_desc, ncm_if_index, is_ncm_up, active_pid) && is_ncm_up) {
           has_ncm = true;
           break;
         }
-        if (i == 7 && monitor_running_) {
-          LogTether("Apple NCM adapter not yet enumerated after 4s; restarting composite devnode to select config 4...");
-          RestartDeviceNode(phone_id);
-          EnablePresentAppleNcmChildren(active_pid);
+        if (i == 8 && monitor_running_) {
+          LogTether("Apple NCM adapter not yet Up after 4.5s; checking disabled NCM child devnodes...");
+          EnablePresentAppleNcmChildren(active_pid, true);
         }
       }
 
-      // If NCM adapter still not active, dynamically enable any disabled child NCM functions for this PID
+      // If NCM adapter still not active, enable any problematic child NCM functions for this PID and poll 3s
       if ((!has_ncm || !is_ncm_up) && monitor_running_) {
-        LogTether("Apple NCM adapter not yet Up. Checking any disabled NCM child devnodes...");
-        EnablePresentAppleNcmChildren(active_pid);
+        LogTether("Apple NCM adapter not yet Up after 12s. Checking any disabled/failed NCM child devnodes...");
+        EnablePresentAppleNcmChildren(active_pid, false);
         for (int i = 0; i < 6 && monitor_running_; ++i) {
           std::this_thread::sleep_for(std::chrono::milliseconds(500));
           if (FindNcmAdapter(ncm_name, ncm_desc, ncm_if_index, is_ncm_up, active_pid) && is_ncm_up) {
@@ -1948,7 +2247,9 @@ void IPhoneTetherManager::MonitorLoop()
       }
 
       if (!has_ncm || !is_ncm_up) {
-        LogTether("Apple NCM adapter did not come up after 13s. Resetting registry to safe index 2.");
+        LogTether("Apple NCM adapter did not come up after 15s. Sending SET_MODE 2 and resetting registry to safe index 2.");
+        std::string reset_err;
+        PerformModeSwitch(2, phone_id, reset_err);
         SetRegistryConfigIndex(phone_id, kSafeIndex, 0);
         {
           std::lock_guard<std::mutex> lock(state_mutex_);
@@ -2115,28 +2416,35 @@ bool IPhoneTetherManager::StopShare(bool full_revert, std::string &error_msg)
   // 1. Disable all ICS network sharing
   DisableAllIcs(error_msg);
 
-  // 2. Check if NCM adapter is currently active and drop carrier via SET_MODE 2 before detaching libusb0
+  // 2. Check if NCM adapter is currently active
   std::wstring ncm_name, ncm_desc;
   uint32_t ncm_if = 0;
   bool ncm_up = false;
   const bool had_ncm = FindNcmAdapter(ncm_name, ncm_desc, ncm_if, ncm_up, active_pid);
 
-  std::string mode_err;
-  PerformModeSwitch(2, active_phone_id, mode_err);
-
   // 3. Restore stock Apple Device Parameters (OriginalConfigurationValue=2, AltConfigurationValue=0)
+  //    and remove session-only usbccgp CDC Union Enumerator values BEFORE SET_MODE 2 reconnects
+  //    so the device comes straight back into 100% stock Apple USB driver state.
   RemoveAllRegistryConfigIndices(full_revert);
+  const bool cdc_cleared = ClearAllCdcUnionEnumerators();
 
-  // 4. Completely detach libusb0 UpperFilters (parent + any child MI_* interfaces) and verify AppleLowerFilter
+  // 4. Drop CDC-NCM mode via SET_MODE 2 while libusb0 is still attached
+  std::string mode_err;
+  const bool mode_reset_ok = PerformModeSwitch(2, active_phone_id, mode_err);
+  if (mode_reset_ok && had_ncm) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+  }
+
+  // 5. Completely detach libusb0 UpperFilters (parent + any child MI_* interfaces) and verify AppleLowerFilter
   const bool filters_changed = DetachAllLibusbFilters();
   filter_attached_ = false;
 
-  // 5. Re-enable Apple Photo / PTP interface (MI_00) so Windows Photos & File Explorer work normally
+  // 6. Re-enable Apple Photo / PTP interface (MI_00) so Windows Photos & File Explorer work normally
   EnablePhotoInterface();
 
-  // 6. Reload pure stock Apple USB stack on connected iPhone/iPad and verify health
+  // 7. Reload pure stock Apple USB stack on connected iPhone/iPad and verify health
   if (!active_phone_id.empty()) {
-    if (filters_changed || had_ncm) {
+    if (filters_changed || cdc_cleared || had_ncm) {
       RestartDeviceNode(active_phone_id);
       std::this_thread::sleep_for(std::chrono::milliseconds(500));
       EnablePhotoInterface();
@@ -2144,7 +2452,7 @@ bool IPhoneTetherManager::StopShare(bool full_revert, std::string &error_msg)
     EnsureDeviceHealthy(active_phone_id);
   }
 
-  // 7. Stop dormant libusb0 kernel service now that all UpperFilters are detached
+  // 8. Stop dormant libusb0 kernel service now that all UpperFilters are detached
   {
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
     if (scm) {
