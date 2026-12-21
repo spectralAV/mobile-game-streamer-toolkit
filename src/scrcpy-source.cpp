@@ -478,6 +478,8 @@ ScrcpySettings read_settings(obs_data_t *data)
   settings.encoder_refresh_minutes = std::clamp(
       static_cast<int32_t>(obs_data_get_int(data, "encoder_refresh_minutes")),
       0, 60);
+  settings.orientation_mode = obs_data_get_string_or_default(
+      data, "orientation_mode", "fit_landscape");
   settings.gpu_zero_copy =
       obs_data_get_bool_with_default(data, "gpu_zero_copy", true);
   settings.show_disconnected_frame =
@@ -529,9 +531,11 @@ ScrcpySource::~ScrcpySource()
 void ScrcpySource::update(obs_data_t *settings)
 {
   bool changed = false;
+  std::string orientation_mode;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     ScrcpySettings next_settings = read_settings(settings);
+    orientation_mode = next_settings.orientation_mode;
     std::string next_command =
         quote_for_log(build_scrcpy_probe_args(next_settings));
     next_command += next_settings.gpu_zero_copy ? " gpu_zero_copy=on"
@@ -548,6 +552,10 @@ void ScrcpySource::update(obs_data_t *settings)
     changed = next_command != last_command_;
     settings_ = next_settings;
     last_command_ = next_command;
+  }
+
+  if (runtime_) {
+    runtime_->set_orientation_mode(orientation_mode);
   }
 
   if (changed) {
@@ -623,6 +631,7 @@ void scrcpy_source_get_defaults(obs_data_t *settings)
   obs_data_set_default_int(settings, "max_size", 0);
   obs_data_set_default_int(settings, "max_fps", 60);
   obs_data_set_default_int(settings, "encoder_refresh_minutes", 0);
+  obs_data_set_default_string(settings, "orientation_mode", "fit_landscape");
   obs_data_set_default_bool(settings, "gpu_zero_copy", true);
   obs_data_set_default_bool(settings, "show_disconnected_frame", true);
   obs_data_set_default_string(settings, "audio_codec", "opus");
@@ -712,6 +721,21 @@ obs_properties_t *scrcpy_source_get_properties(void *data)
   obs_properties_add_int(
       props, "encoder_refresh_minutes",
       obs_module_text("ScrcpySource.EncoderRefreshMinutes"), 0, 60, 1);
+  obs_property_t *orientation_mode = obs_properties_add_list(
+      props, "orientation_mode",
+      obs_module_text("ScrcpySource.OrientationMode"), OBS_COMBO_TYPE_LIST,
+      OBS_COMBO_FORMAT_STRING);
+  obs_property_list_add_string(
+      orientation_mode,
+      obs_module_text("ScrcpySource.OrientationMode.FitLandscape"),
+      "fit_landscape");
+  obs_property_list_add_string(
+      orientation_mode,
+      obs_module_text("ScrcpySource.OrientationMode.FitPortrait"),
+      "fit_portrait");
+  obs_property_list_add_string(
+      orientation_mode, obs_module_text("ScrcpySource.OrientationMode.Native"),
+      "native");
   obs_properties_add_bool(props, "gpu_zero_copy",
                           obs_module_text("ScrcpySource.GpuZeroCopy"));
   obs_properties_add_bool(

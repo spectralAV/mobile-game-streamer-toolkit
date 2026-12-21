@@ -32,6 +32,7 @@ public:
 
   void start(const ScrcpySettings &settings);
   void stop();
+  void set_orientation_mode(const std::string &mode);
 
   uint32_t width() const;
   uint32_t height() const;
@@ -88,6 +89,7 @@ private:
 
   std::atomic<uint32_t> width_{1280};
   std::atomic<uint32_t> height_{720};
+  std::atomic<VideoFitMode> fit_mode_{VideoFitMode::FitLandscape};
 
   std::atomic<uint64_t> latest_video_pts_us_{0};
   std::atomic<uint64_t> latest_presented_video_pts_us_{0};

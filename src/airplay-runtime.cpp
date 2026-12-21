@@ -470,6 +470,7 @@ bool AirPlayRuntime::start(const AirPlaySettings &settings)
     std::lock_guard<std::mutex> env_lock(g_airplay_start_env_mutex);
     ScopedEnvOverride env_dnssd("MIRRORSIM_EXTERNAL_DNSSD",
                                 external_dnssd ? "1" : nullptr);
+    ScopedEnvOverride env_compressed("MIRRORSIM_COMPRESSED_ONLY", "1");
     const bool set_custom_mac =
         external_dnssd ||
         settings_.receiver_name != kDefaultAirPlayReceiverName ||
@@ -563,12 +564,12 @@ bool AirPlayRuntime::start(const AirPlaySettings &settings)
     telemetry_.state = "Listening";
     telemetry_.device_label.clear();
     telemetry_.bind_interface = bound_interface_label_;
-    telemetry_.codec = "h264";
+    telemetry_.codec = "auto (h264/hevc)";
     telemetry_.video_path =
         (settings_.gpu_zero_copy && presenter_ &&
          presenter_->obs_supports_d3d11_zero_copy())
             ? "D3D11VA Zero-Copy GPU (ready)"
-            : "Software H.264 (ready)";
+            : "Software H.264/HEVC (ready)";
     telemetry_.width = settings_.display_width;
     telemetry_.height = settings_.display_height;
     telemetry_.fps = 0.0;
@@ -619,6 +620,8 @@ void AirPlayRuntime::stop()
   {
     std::lock_guard<std::mutex> video_lock(video_mutex_);
     reset_h264_decoder();
+    cached_sps_pps_.clear();
+    active_codec_ = AirPlayVideoCodec::Unknown;
     config_pending_ = true;
     if (presenter_) {
       presenter_->reset_producer();
@@ -893,15 +896,30 @@ void AirPlayRuntime::output_airplay_video(const SFgVideoFrame *frame)
   }
 }
 
-bool AirPlayRuntime::ensure_h264_decoder()
+bool AirPlayRuntime::ensure_video_decoder(AirPlayVideoCodec codec_kind)
 {
-  if (video_decoder_) {
+  const AirPlayVideoCodec target_kind =
+      (codec_kind == AirPlayVideoCodec::Hevc) ? AirPlayVideoCodec::Hevc
+                                              : AirPlayVideoCodec::H264;
+  if (video_decoder_ && decoder_codec_ == target_kind) {
     return true;
   }
+  if (video_decoder_) {
+    reset_h264_decoder();
+  }
 
-  const AVCodec *codec = avcodec_find_decoder(AV_CODEC_ID_H264);
+  const AVCodecID codec_id = (target_kind == AirPlayVideoCodec::Hevc)
+                                 ? AV_CODEC_ID_HEVC
+                                 : AV_CODEC_ID_H264;
+  const char *codec_label =
+      (target_kind == AirPlayVideoCodec::Hevc) ? "HEVC" : "H.264";
+  const char *codec_id_str =
+      (target_kind == AirPlayVideoCodec::Hevc) ? "hevc" : "h264";
+
+  const AVCodec *codec = avcodec_find_decoder(codec_id);
   if (!codec) {
-    blog(LOG_ERROR, "[obs-airplay-source] H.264 decoder not available");
+    blog(LOG_ERROR, "[obs-airplay-source] %s decoder not available",
+         codec_label);
     return false;
   }
 
@@ -910,7 +928,8 @@ bool AirPlayRuntime::ensure_h264_decoder()
   video_sw_frame_ = av_frame_alloc();
   video_packet_ = av_packet_alloc();
   if (!video_decoder_ || !video_frame_ || !video_sw_frame_ || !video_packet_) {
-    blog(LOG_ERROR, "[obs-airplay-source] could not allocate H.264 decoder");
+    blog(LOG_ERROR, "[obs-airplay-source] could not allocate %s decoder",
+         codec_label);
     reset_h264_decoder();
     return false;
   }
@@ -938,20 +957,21 @@ bool AirPlayRuntime::ensure_h264_decoder()
       video_decoder_->get_format = select_airplay_hw_format;
       video_hw_decode_ = true;
       blog(LOG_INFO,
-           "[obs-airplay-source] D3D11VA hardware H.264 decode initialized on GPU '%s'",
+           "[obs-airplay-source] D3D11VA hardware %s decode initialized on GPU '%s'",
+           codec_label,
            adapter_name.empty() ? "(default)" : adapter_name.c_str());
     } else {
       blog(LOG_WARNING,
-           "[obs-airplay-source] D3D11VA unavailable (%s); falling back to software H.264 decode",
-           hw_err.c_str());
+           "[obs-airplay-source] D3D11VA unavailable (%s); falling back to software %s decode",
+           hw_err.c_str(), codec_label);
     }
   }
 
   int ret = avcodec_open2(video_decoder_, codec, nullptr);
   if (ret < 0 && video_hw_decode_) {
     blog(LOG_WARNING,
-         "[obs-airplay-source] D3D11VA H.264 decoder open failed (%s); falling back to software decode",
-         av_error_string(ret).c_str());
+         "[obs-airplay-source] D3D11VA %s decoder open failed (%s); falling back to software decode",
+         codec_label, av_error_string(ret).c_str());
     avcodec_free_context(&video_decoder_);
     video_decoder_ = avcodec_alloc_context3(codec);
     if (!video_decoder_) {
@@ -968,13 +988,20 @@ bool AirPlayRuntime::ensure_h264_decoder()
   }
 
   if (ret < 0) {
-    blog(LOG_ERROR, "[obs-airplay-source] could not open H.264 decoder: %s",
-         av_error_string(ret).c_str());
+    blog(LOG_ERROR, "[obs-airplay-source] could not open %s decoder: %s",
+         codec_label, av_error_string(ret).c_str());
     reset_h264_decoder();
     return false;
   }
 
-  blog(LOG_INFO, "[obs-airplay-source] using OBS-side H.264 decoder (%s)",
+  decoder_codec_ = target_kind;
+  {
+    std::lock_guard<std::mutex> tlock(telemetry_mutex_);
+    telemetry_.codec = codec_id_str;
+  }
+
+  blog(LOG_INFO, "[obs-airplay-source] using OBS-side %s decoder (%s)",
+       codec_label,
        video_hw_decode_ ? "D3D11VA Zero-Copy GPU" : "software");
   return true;
 }
@@ -995,6 +1022,7 @@ void AirPlayRuntime::reset_h264_decoder()
   }
   video_hw_decode_ = false;
   video_hw_format_ = AV_PIX_FMT_NONE;
+  decoder_codec_ = AirPlayVideoCodec::Unknown;
   logged_first_video_frame_ = false;
   logged_first_audio_frame_ = false;
   logged_encoded_video_path_ = false;
@@ -1057,7 +1085,9 @@ void AirPlayRuntime::output_decoded_video_frame(const AVFrame *frame,
       return;
     }
     presented = presenter_->submit_cpu_avframe(frame);
-    path_label = "Software H.264";
+    path_label = (decoder_codec_ == AirPlayVideoCodec::Hevc)
+                     ? "Software HEVC"
+                     : "Software H.264";
   }
 
   if (!presented) {
@@ -1101,9 +1131,9 @@ std::string AirPlayRuntime::get_sps_pps_cache_path() const
   return "";
 }
 
-void AirPlayRuntime::save_sps_pps_cache()
+void AirPlayRuntime::save_sps_pps_cache(AirPlayVideoCodec codec)
 {
-  if (cached_sps_pps_.empty()) {
+  if (cached_sps_pps_.empty() || codec == AirPlayVideoCodec::Unknown) {
     return;
   }
   const std::string path = get_sps_pps_cache_path();
@@ -1112,70 +1142,58 @@ void AirPlayRuntime::save_sps_pps_cache()
   }
   FILE *f = fopen(path.c_str(), "wb");
   if (f) {
-    const uint32_t magic = 0x53505350; // 'SPSP'
-    const uint32_t width = width_.load();
-    const uint32_t height = height_.load();
+    const uint32_t magic = 0x32534350u; // 'PCS2' (codec + canvas validated)
+    const uint32_t codec_u32 = (codec == AirPlayVideoCodec::Hevc) ? 2u : 1u;
+    const uint32_t canvas_w = settings_.display_width;
+    const uint32_t canvas_h = settings_.display_height;
     const uint32_t len = static_cast<uint32_t>(cached_sps_pps_.size());
     fwrite(&magic, 4, 1, f);
-    fwrite(&width, 4, 1, f);
-    fwrite(&height, 4, 1, f);
+    fwrite(&codec_u32, 4, 1, f);
+    fwrite(&canvas_w, 4, 1, f);
+    fwrite(&canvas_h, 4, 1, f);
     fwrite(&len, 4, 1, f);
     fwrite(cached_sps_pps_.data(), 1, len, f);
     fclose(f);
   }
 }
 
-void AirPlayRuntime::load_sps_pps_cache()
+void AirPlayRuntime::load_sps_pps_cache(AirPlayVideoCodec expected_codec)
 {
-  if (!cached_sps_pps_.empty()) {
+  if (!cached_sps_pps_.empty() ||
+      expected_codec == AirPlayVideoCodec::Unknown) {
     return;
   }
   const std::string path = get_sps_pps_cache_path();
-  if (!path.empty()) {
-    FILE *f = fopen(path.c_str(), "rb");
-    if (f) {
-      uint32_t magic = 0;
-      uint32_t width = 0;
-      uint32_t height = 0;
-      uint32_t len = 0;
-      if (fread(&magic, 4, 1, f) == 1 && magic == 0x53505350 &&
-          fread(&width, 4, 1, f) == 1 &&
-          fread(&height, 4, 1, f) == 1 &&
-          fread(&len, 4, 1, f) == 1 && len > 0 && len < 4096) {
-        std::vector<uint8_t> buf(len);
-        if (fread(buf.data(), 1, len, f) == len) {
-          cached_sps_pps_ = std::move(buf);
-          config_pending_ = true;
-          if (width > 0 && height > 0) {
-            width_ = width;
-            height_ = height;
-          }
-          blog(LOG_INFO,
-               "[obs-airplay-source] loaded cached %u bytes SPS/PPS parameter set (%ux%u)",
-               len, width, height);
-        }
-      }
-      fclose(f);
+  if (path.empty()) {
+    return;
+  }
+  FILE *f = fopen(path.c_str(), "rb");
+  if (!f) {
+    return;
+  }
+  uint32_t magic = 0;
+  uint32_t codec_u32 = 0;
+  uint32_t canvas_w = 0;
+  uint32_t canvas_h = 0;
+  uint32_t len = 0;
+  const uint32_t expected_u32 =
+      (expected_codec == AirPlayVideoCodec::Hevc) ? 2u : 1u;
+  if (fread(&magic, 4, 1, f) == 1 && magic == 0x32534350u &&
+      fread(&codec_u32, 4, 1, f) == 1 && codec_u32 == expected_u32 &&
+      fread(&canvas_w, 4, 1, f) == 1 && canvas_w == settings_.display_width &&
+      fread(&canvas_h, 4, 1, f) == 1 && canvas_h == settings_.display_height &&
+      fread(&len, 4, 1, f) == 1 && len > 0 && len <= 1024) {
+    std::vector<uint8_t> buf(len);
+    if (fread(buf.data(), 1, len, f) == len) {
+      cached_sps_pps_ = std::move(buf);
+      config_pending_ = true;
+      blog(LOG_INFO,
+           "[obs-airplay-source] loaded cached %u bytes %s parameter set (canvas %ux%u)",
+           len, (expected_codec == AirPlayVideoCodec::Hevc) ? "HEVC" : "H.264",
+           canvas_w, canvas_h);
     }
   }
-
-  // Built-in fallback parameter set for iPhone (2560x1182 High@L5.1)
-  if (cached_sps_pps_.empty()) {
-    static const uint8_t kDefaultIPhoneSpsPps[] = {
-        0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x33,
-        0xac, 0xd9, 0x40, 0x28, 0x00, 0x95, 0xfa, 0xc0,
-        0x44, 0x00, 0x00, 0x03, 0x00, 0x04, 0x00, 0x00,
-        0x03, 0x01, 0xe0, 0x3c, 0x60, 0xc6, 0x58,
-        0x00, 0x00, 0x00, 0x01, 0x68, 0xeb, 0xe3, 0xcb,
-        0x22, 0xc0};
-    cached_sps_pps_.assign(kDefaultIPhoneSpsPps,
-                           kDefaultIPhoneSpsPps + sizeof(kDefaultIPhoneSpsPps));
-    config_pending_ = true;
-    width_ = 2560;
-    height_ = 1182;
-    blog(LOG_INFO,
-         "[obs-airplay-source] using fallback SPS/PPS parameter set (2560x1182)");
-  }
+  fclose(f);
 }
 
 bool AirPlayRuntime::output_encoded_h264_payload(const uint8_t *payload,
@@ -1186,63 +1204,89 @@ bool AirPlayRuntime::output_encoded_h264_payload(const uint8_t *payload,
     return false;
   }
 
-  if (!ensure_h264_decoder()) {
-    return false;
+  const AirPlayVideoCodec detected =
+      airplay_detect_video_codec(payload, payload_len);
+  if (detected != AirPlayVideoCodec::Unknown && detected != active_codec_) {
+    active_codec_ = detected;
+    cached_sps_pps_.clear();
+    config_pending_ = true;
+    logged_encoded_video_path_ = false;
+    blog(LOG_INFO, "[obs-airplay-source] detected AirPlay %s stream",
+         (active_codec_ == AirPlayVideoCodec::Hevc) ? "HEVC (H.265)" : "H.264");
   }
 
-  if (!logged_encoded_video_path_) {
-    blog(LOG_INFO, "[obs-airplay-source] receiving encoded AirPlay H.264");
-    logged_encoded_video_path_ = true;
-  }
+  const AirPlayVideoCodec effective_codec =
+      (active_codec_ != AirPlayVideoCodec::Unknown) ? active_codec_
+                                                    : AirPlayVideoCodec::H264;
+  const char *codec_label =
+      (effective_codec == AirPlayVideoCodec::Hevc) ? "HEVC" : "H.264";
 
-  if (cached_sps_pps_.empty()) {
-    load_sps_pps_cache();
-  }
-
-  if (airplay_is_h264_parameter_set_only(payload, payload_len)) {
-    const std::vector<uint8_t> sps_pps =
-        airplay_extract_sps_pps(payload, payload_len);
-    if (!sps_pps.empty()) {
-      cached_sps_pps_ = sps_pps;
+  if (airplay_is_video_parameter_set_only(payload, payload_len,
+                                          effective_codec)) {
+    const std::vector<uint8_t> params =
+        airplay_extract_video_param_sets(payload, payload_len, effective_codec);
+    if (!params.empty()) {
+      cached_sps_pps_ = params;
       config_pending_ = true;
-      save_sps_pps_cache();
+      save_sps_pps_cache(effective_codec);
       {
         std::lock_guard<std::mutex> tlock(telemetry_mutex_);
         ++telemetry_.sps_pps_updates;
+        telemetry_.codec =
+            (effective_codec == AirPlayVideoCodec::Hevc) ? "hevc" : "h264";
       }
       blog(LOG_INFO,
-           "[obs-airplay-source] cached %zu bytes SPS/PPS parameter set",
-           cached_sps_pps_.size());
+           "[obs-airplay-source] cached %zu bytes %s parameter set",
+           cached_sps_pps_.size(),
+           (effective_codec == AirPlayVideoCodec::Hevc) ? "HEVC VPS/SPS/PPS"
+                                                        : "H.264 SPS/PPS");
     }
     return true;
   }
 
-  if (airplay_h264_contains_sps(payload, payload_len)) {
-    const std::vector<uint8_t> sps_pps =
-        airplay_extract_sps_pps(payload, payload_len);
-    if (!sps_pps.empty()) {
-      cached_sps_pps_ = sps_pps;
+  if (!ensure_video_decoder(effective_codec)) {
+    return false;
+  }
+
+  if (!logged_encoded_video_path_) {
+    blog(LOG_INFO, "[obs-airplay-source] receiving encoded AirPlay %s",
+         codec_label);
+    logged_encoded_video_path_ = true;
+  }
+
+  if (airplay_video_contains_param_sets(payload, payload_len,
+                                        effective_codec)) {
+    const std::vector<uint8_t> params =
+        airplay_extract_video_param_sets(payload, payload_len, effective_codec);
+    if (!params.empty()) {
+      cached_sps_pps_ = params;
       config_pending_ = false;
-      save_sps_pps_cache();
+      save_sps_pps_cache(effective_codec);
       std::lock_guard<std::mutex> tlock(telemetry_mutex_);
       ++telemetry_.sps_pps_updates;
     }
+  } else if (cached_sps_pps_.empty()) {
+    load_sps_pps_cache(effective_codec);
   }
 
-  const std::vector<uint8_t> prepared = airplay_prepare_h264_packet(
-      payload, payload_len, is_key, config_pending_, cached_sps_pps_);
+  const std::vector<uint8_t> prepared = airplay_prepare_video_packet(
+      payload, payload_len, is_key, config_pending_, cached_sps_pps_,
+      effective_codec);
   if (prepared.size() > payload_len) {
     config_pending_ = false;
   }
 
   if (av_new_packet(video_packet_, static_cast<int>(prepared.size())) < 0) {
-    blog(LOG_WARNING, "[obs-airplay-source] could not allocate H.264 packet");
+    blog(LOG_WARNING, "[obs-airplay-source] could not allocate %s packet",
+         codec_label);
     return false;
   }
   memcpy(video_packet_->data, prepared.data(), prepared.size());
   video_packet_->pts = pts ? static_cast<int64_t>(pts) : AV_NOPTS_VALUE;
   video_packet_->dts = video_packet_->pts;
-  if (is_key || airplay_h264_contains_idr(prepared.data(), prepared.size())) {
+  if (is_key || airplay_video_contains_keyframe(prepared.data(),
+                                                prepared.size(),
+                                                effective_codec)) {
     video_packet_->flags |= AV_PKT_FLAG_KEY;
   }
 
@@ -1281,7 +1325,8 @@ bool AirPlayRuntime::output_encoded_h264_payload(const uint8_t *payload,
       {
         std::lock_guard<std::mutex> tlock(telemetry_mutex_);
         ++telemetry_.decoder_reset_count;
-        telemetry_.last_recovery_reason = "H.264 flush on invalid data";
+        telemetry_.last_recovery_reason =
+            std::string(codec_label) + " flush on invalid data";
       }
     }
     static uint64_t last_log_time = 0;
@@ -1289,8 +1334,8 @@ bool AirPlayRuntime::output_encoded_h264_payload(const uint8_t *payload,
     if (now - last_log_time > 2000000000ULL) {
       last_log_time = now;
       blog(LOG_WARNING,
-           "[obs-airplay-source] could not send H.264 packet to decoder: %s",
-           av_error_string(ret).c_str());
+           "[obs-airplay-source] could not send %s packet to decoder: %s",
+           codec_label, av_error_string(ret).c_str());
     }
     return false;
   }
@@ -1302,7 +1347,7 @@ bool AirPlayRuntime::output_encoded_h264_payload(const uint8_t *payload,
     }
     if (ret < 0) {
       blog(LOG_WARNING,
-           "[obs-airplay-source] could not receive H.264 frame: %s",
+           "[obs-airplay-source] could not receive %s frame: %s", codec_label,
            av_error_string(ret).c_str());
       return false;
     }
@@ -1453,6 +1498,8 @@ void AirPlayRuntime::disconnected(const char *remoteName,
     {
       std::lock_guard<std::mutex> video_lock(video_mutex_);
       reset_h264_decoder();
+      cached_sps_pps_.clear();
+      active_codec_ = AirPlayVideoCodec::Unknown;
       config_pending_ = true;
     }
     {

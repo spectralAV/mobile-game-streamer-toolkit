@@ -1,6 +1,7 @@
 #pragma once
 
 #include "airplay-dnssd.h"
+#include "airplay-h264.h"
 #include "obs-video-presenter.h"
 #include "stream-telemetry.h"
 
@@ -150,12 +151,12 @@ private:
   void output_airplay_audio(const SFgAudioFrame *frame);
   bool output_encoded_h264_payload(const uint8_t *payload, size_t payload_len,
                                    uint64_t pts, int is_key);
-  bool ensure_h264_decoder();
+  bool ensure_video_decoder(AirPlayVideoCodec codec);
   void reset_h264_decoder();
   void output_decoded_video_frame(const AVFrame *frame, double decode_ms);
   void log_media_cast_unsupported_once(const char *url);
-  void load_sps_pps_cache();
-  void save_sps_pps_cache();
+  void load_sps_pps_cache(AirPlayVideoCodec expected_codec);
+  void save_sps_pps_cache(AirPlayVideoCodec codec);
   std::string get_sps_pps_cache_path() const;
   void update_fps_telemetry_locked(double decode_ms);
 
@@ -225,6 +226,8 @@ private:
 
   std::vector<uint8_t> cached_sps_pps_;
   bool config_pending_ = false;
+  AirPlayVideoCodec active_codec_ = AirPlayVideoCodec::Unknown;
+  AirPlayVideoCodec decoder_codec_ = AirPlayVideoCodec::Unknown;
 
   void *library_ = nullptr;
   void *server_ = nullptr;

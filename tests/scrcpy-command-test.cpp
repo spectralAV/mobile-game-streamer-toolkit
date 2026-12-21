@@ -1,4 +1,5 @@
 #include "scrcpy-command.h"
+#include "video-fit.h"
 
 #include <cstdlib>
 #include <iostream>
@@ -94,6 +95,44 @@ int main()
          "legacy UI preset labels must not be sent as MediaFormat options");
   expect(normalize_audio_codec_options("None").empty(),
          "audio None label must not be sent as MediaFormat options");
+
+  // Orientation fit mode parsing and aspect-preserving geometry tests
+  expect(parse_video_fit_mode("") == VideoFitMode::FitLandscape,
+         "empty orientation mode defaults to FitLandscape");
+  expect(parse_video_fit_mode("fit_landscape") == VideoFitMode::FitLandscape,
+         "fit_landscape parses to FitLandscape");
+  expect(parse_video_fit_mode("fit_portrait") == VideoFitMode::FitPortrait,
+         "fit_portrait parses to FitPortrait");
+  expect(parse_video_fit_mode("native") == VideoFitMode::Native,
+         "native parses to Native");
+
+  const VideoFitRect land_in_land =
+      compute_video_fit_rect(1920, 860, VideoFitMode::FitLandscape);
+  expect(land_in_land.canvas_w == 1920 && land_in_land.canvas_h == 860 &&
+             land_in_land.dst_x == 0 && land_in_land.dst_y == 0 &&
+             land_in_land.dst_w == 1920 && land_in_land.dst_h == 860,
+         "landscape frame in FitLandscape must render 1:1 edge-to-edge");
+
+  const VideoFitRect port_in_land =
+      compute_video_fit_rect(860, 1920, VideoFitMode::FitLandscape);
+  expect(port_in_land.canvas_w == 1920 && port_in_land.canvas_h == 860 &&
+             port_in_land.dst_y == 0 && port_in_land.dst_h == 860 &&
+             port_in_land.dst_w == 385 && port_in_land.dst_x == 767,
+         "portrait frame in FitLandscape must fit inside 1920x860 centered");
+
+  const VideoFitRect land_in_port =
+      compute_video_fit_rect(1920, 860, VideoFitMode::FitPortrait);
+  expect(land_in_port.canvas_w == 860 && land_in_port.canvas_h == 1920 &&
+             land_in_port.dst_x == 0 && land_in_port.dst_w == 860 &&
+             land_in_port.dst_h == 385 && land_in_port.dst_y == 767,
+         "landscape frame in FitPortrait must fit inside 860x1920 centered");
+
+  const VideoFitRect port_native =
+      compute_video_fit_rect(860, 1920, VideoFitMode::Native);
+  expect(port_native.canvas_w == 860 && port_native.canvas_h == 1920 &&
+             port_native.dst_x == 0 && port_native.dst_y == 0 &&
+             port_native.dst_w == 860 && port_native.dst_h == 1920,
+         "Native mode must preserve dynamic portrait dimensions");
 
   return 0;
 }

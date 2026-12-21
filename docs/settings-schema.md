@@ -26,6 +26,7 @@ Starting with **v1.0.0**, Mobile Game Streamer Toolkit (`obs-scrcpy-source`) per
 | `max_fps` | `int` | `60` | `0..240` | Maximum capture frame rate (`0` = uncapped). |
 | `video_codec_options` | `string` | `""` | Comma-separated `key:type=value` | Optional Android `MediaFormat` video encoder overrides. |
 | `encoder_refresh_minutes` | `int` | `0` | `0..60` | Optional periodic device encoder recycle interval in minutes (`0` = disabled). |
+| `orientation_mode` | `string` | `"fit_landscape"` | `"fit_landscape"`, `"fit_portrait"`, `"native"` | Controls how portrait/landscape rotations frame inside OBS (`"fit_landscape"` centers vertical screens inside the landscape bounding box with transparent margins; `"fit_portrait"` fits inside portrait 9:16; `"native"` resizes the OBS source dynamically). |
 | `gpu_zero_copy` | `bool` | `true` | `true` / `false` | Enables LUID-matched `D3D11VA` + `ID3D11VideoProcessor` keyed-mutex shared texture import into OBS (`gs_texture_open_shared`). Automatically falls back to CPU upload if unavailable. |
 | `show_disconnected_frame` | `bool` | `true` | `true` / `false` | Renders a clean aspect-aware `"Device disconnected"` frame while waiting for connection/reconnect. |
 | `audio_codec` | `string` | `"opus"` | `"opus"`, `"aac"`, `"flac"`, `"raw"` | Device-side audio codec. |
@@ -51,7 +52,7 @@ Starting with **v1.0.0**, Mobile Game Streamer Toolkit (`obs-scrcpy-source`) per
 | `airplay_receiver_name` | `string` | `"OBS AirPlay"` | Non-empty string (<= 63 chars) | Bonjour receiver name displayed in Apple Control Center -> Screen Mirroring. |
 | `airplay_network_interface` | `string` | `""` | Adapter GUID, friendly name, IPv4, or `""` | Optional per-source network adapter binding for Bonjour `_airplay._tcp` / `_raop._tcp` advertisement (`""` = all active interfaces). |
 | `airplay_resolution` | `string` | `"1440p"` | `"1080p"`, `"1440p"`, `"4k"`, `"portrait_2k"`, `"portrait_4k"` | Advertised AirPlay display resolution preset (`1920x1080`, `2560x1440`, `3840x2160`, `1440x2560`, `2160x3840`). Legacy `"2160p"` normalizes to `"4k"`. |
-| `airplay_gpu_zero_copy` | `bool` | `true` | `true` / `false` | Enables `D3D11VA` hardware H.264 decode + zero-copy D3D11 shared texture rendering into OBS, with seamless software/CPU fallback. |
+| `airplay_gpu_zero_copy` | `bool` | `true` | `true` / `false` | Enables `D3D11VA` hardware H.264/HEVC (H.265) decode + zero-copy D3D11 shared texture rendering into OBS, with seamless software/CPU fallback. |
 | `show_disconnected_frame` | `bool` | `true` | `true` / `false` | Renders a clean placeholder frame while waiting for Screen Mirroring to start. |
 | `airplay_dll_path` | `string` | `""` | File path or `""` | Optional override path to `airplay2dll.dll` (`""` resolves the bundled DLL beside the plugin). |
 | `airplay_raop_port` | `int` | `5000` | `1..65535` | TCP/UDP RAOP audio port (set unique values when running multiple AirPlay sources concurrently). |

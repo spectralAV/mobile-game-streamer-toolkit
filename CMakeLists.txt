@@ -92,6 +92,7 @@ target_sources(
     src/airplay-video-format.h
     src/d3d11-zero-copy.h
     src/obs-video-presenter.h
+    src/video-fit.h
     src/scrcpy-command.h
     src/scrcpy-disconnected-frame.h
     src/scrcpy-low-latency.h

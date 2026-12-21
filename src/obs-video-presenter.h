@@ -1,6 +1,7 @@
 #pragma once
 
 #include "d3d11-zero-copy.h"
+#include "video-fit.h"
 
 #include <obs.h>
 
@@ -49,6 +50,11 @@ public:
 
   // Consumer API (MUST be called on the OBS graphics thread inside video_render):
   void render(gs_effect_t *effect);
+
+  // Controls whether portrait/landscape orientation changes are aspect-fitted
+  // inside a stable landscape/portrait source box or resize dynamically.
+  void set_fit_mode(VideoFitMode mode) { fit_mode_.store(mode); }
+  VideoFitMode fit_mode() const { return fit_mode_.load(); }
 
   // Destroys all OBS gs_texture_t handles. Must be called inside
   // obs_enter_graphics/obs_leave_graphics after stopping producer threads.
@@ -99,6 +105,7 @@ private:
   uint64_t obs_cpu_uploaded_seq_ = 0;
 
   std::atomic<bool> using_zero_copy_{false};
+  std::atomic<VideoFitMode> fit_mode_{VideoFitMode::Native};
   std::atomic<uint32_t> active_width_{0};
   std::atomic<uint32_t> active_height_{0};
 };

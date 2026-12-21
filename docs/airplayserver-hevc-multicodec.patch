@@ -1,0 +1,403 @@
+# Patch against Mahcks/AirPlayServer v0.5.2 (commit 71b3a535)
+# Enables AirPlay 2 SupportsScreenMultiCodec (bit 42, H.265/HEVC for 1440p/4K),
+# ISO BMFF hvc1/hvcC VPS/SPS/PPS extraction, 0x1e/0x5e pause/resume, and MIRRORSIM_COMPRESSED_ONLY.
+
+--- a/AirPlayServerLib/lib/global.h
++++ b/AirPlayServerLib/lib/global.h
+@@ -4,7 +4,7 @@
+ /* Mirror/audio receiver capabilities. Direct AirPlay video and HLS are not
+  * advertised because this project does not implement URL-based playback. */
+ #define GLOBAL_FEATURES_1 0x5A7FFEE6U
+-#define GLOBAL_FEATURES_2 0x00000000U
++#define GLOBAL_FEATURES_2 0x00000400U /* Bit 42: SupportsScreenMultiCodec (H.265/HEVC for >1080p) */
+ #define GLOBAL_MODEL    "AppleTV14,1"
+ #define GLOBAL_VERSION  "845.5.1"
+ #define GLOBAL_DISPLAY_WIDTH        1920
+--- a/AirPlayServerLib/lib/airplay.c
++++ b/AirPlayServerLib/lib/airplay.c
+@@ -163,7 +163,7 @@
+ "<key>deviceid</key>\r\n"\
+ "<string>%s</string>\r\n"\
+ "<key>features</key>\r\n"\
+-"<integer>%u</integer>\r\n"\
++"<integer>%llu</integer>\r\n"\
+ "<key>model</key>\r\n"\
+ "<string>" GLOBAL_MODEL "</string>\r\n"\
+ "<key>protovers</key>\r\n"\
+--- a/AirPlayServerLib/lib/airplay_handlers.h
++++ b/AirPlayServerLib/lib/airplay_handlers.h
+@@ -114,7 +114,10 @@
+ 	memset(deviceid, 0, 3 * MAX_HWADDR_LEN);
+ 	int ret = utils_hwaddr_airplay(deviceid, sizeof(deviceid), conn->airplay->hwaddr, conn->airplay->hwaddrlen);
+ 	char* data = malloc(1024);
+-	sprintf(data, SERVER_INFO, deviceid, GLOBAL_FEATURES_1);
++	{
++		const unsigned long long features = (((unsigned long long)GLOBAL_FEATURES_2) << 32) | (unsigned long long)GLOBAL_FEATURES_1;
++		sprintf(data, SERVER_INFO, deviceid, features);
++	}
+ 	*response_data = data;
+ 	*response_datalen = strlen(data);
+ }
+--- a/AirPlayServerLib/lib/raop_handlers.h
++++ b/AirPlayServerLib/lib/raop_handlers.h
+@@ -94,6 +94,10 @@
+ 
+ 	plist_from_bin(info, (uint32_t)sizeof(info), &info_node);
+ 	if (info_node != NULL) {
++		{
++			const uint64_t features = (((uint64_t)GLOBAL_FEATURES_2) << 32) | (uint64_t)GLOBAL_FEATURES_1;
++			plist_dict_set_item(info_node, "features", plist_new_uint(features));
++		}
+ 		plist_dict_set_item(info_node, "model", plist_new_string(GLOBAL_MODEL));
+ 		plist_dict_set_item(info_node, "maxFPS", plist_new_uint(GLOBAL_DISPLAY_MAX_FPS));
+ 		plist_dict_set_item(info_node, "refreshRate",
+--- a/AirPlayServerLib/lib/raop_rtp_mirror.c
++++ b/AirPlayServerLib/lib/raop_rtp_mirror.c
+@@ -364,6 +364,130 @@
+ /**
+  * mirror
+  */
++static int mirror_extract_hevc_param_sets(const unsigned char* payload, size_t payload_size,
++                                          unsigned char** out_buf, size_t* out_len) {
++    if (!payload || !out_buf || !out_len || payload_size < 8) {
++        return 0;
++    }
++    *out_buf = NULL;
++    *out_len = 0;
++
++    /* Locate the ISO BMFF hvcC box inside the hvc1 VisualSampleEntry. */
++    const unsigned char* hvcc_body = NULL;
++    size_t hvcc_body_size = 0;
++
++    if (payload_size > 94 && memcmp(payload + 4, "hvc1", 4) == 0) {
++        size_t box_pos = 86;
++        while (box_pos + 8 <= payload_size) {
++            size_t box_size = ((size_t)payload[box_pos + 0] << 24)
++                            | ((size_t)payload[box_pos + 1] << 16)
++                            | ((size_t)payload[box_pos + 2] << 8)
++                            | (size_t)payload[box_pos + 3];
++            if (box_size < 8 || box_size > payload_size - box_pos) {
++                break;
++            }
++            if (memcmp(payload + box_pos + 4, "hvcC", 4) == 0) {
++                hvcc_body = payload + box_pos + 8;
++                hvcc_body_size = box_size - 8;
++                break;
++            }
++            box_pos += box_size;
++        }
++    }
++
++    if (!hvcc_body) {
++        for (size_t pos = 4; pos + 4 <= payload_size; ++pos) {
++            if (memcmp(payload + pos, "hvcC", 4) == 0) {
++                size_t box_size = ((size_t)payload[pos - 4] << 24)
++                                | ((size_t)payload[pos - 3] << 16)
++                                | ((size_t)payload[pos - 2] << 8)
++                                | (size_t)payload[pos - 1];
++                if (box_size >= 31 && pos - 4 + box_size <= payload_size) {
++                    hvcc_body = payload + pos + 4;
++                    hvcc_body_size = box_size - 8;
++                    break;
++                }
++            }
++        }
++    }
++
++    if (!hvcc_body || hvcc_body_size < 23) {
++        return 0;
++    }
++
++    const unsigned int num_arrays = hvcc_body[22];
++    size_t total_len = 0;
++    int has_vps = 0;
++    int has_sps = 0;
++    int has_pps = 0;
++
++    /* Pass 1: validate structure and calculate total Annex-B output size. */
++    size_t pos = 23;
++    for (unsigned int a = 0; a < num_arrays; ++a) {
++        if (pos + 3 > hvcc_body_size) {
++            return 0;
++        }
++        const unsigned int nal_type = hvcc_body[pos] & 0x3Fu;
++        const unsigned int num_nalus = ((unsigned int)hvcc_body[pos + 1] << 8) | (unsigned int)hvcc_body[pos + 2];
++        pos += 3;
++        for (unsigned int n = 0; n < num_nalus; ++n) {
++            if (pos + 2 > hvcc_body_size) {
++                return 0;
++            }
++            const size_t nalu_len = ((size_t)hvcc_body[pos] << 8) | (size_t)hvcc_body[pos + 1];
++            pos += 2;
++            if (nalu_len == 0 || nalu_len > hvcc_body_size - pos) {
++                return 0;
++            }
++            if (nal_type == 32u || nal_type == 33u || nal_type == 34u) {
++                if (nal_type == 32u) has_vps = 1;
++                if (nal_type == 33u) has_sps = 1;
++                if (nal_type == 34u) has_pps = 1;
++                if (total_len + 4 + nalu_len >= 102400u) {
++                    return 0;
++                }
++                total_len += 4 + nalu_len;
++            }
++            pos += nalu_len;
++        }
++    }
++
++    if (!has_vps || !has_sps || !has_pps || total_len == 0) {
++        return 0;
++    }
++
++    unsigned char* buf = (unsigned char*)malloc(total_len);
++    if (!buf) {
++        return 0;
++    }
++
++    /* Pass 2: emit Annex-B start-code prefixed VPS/SPS/PPS NALUs. */
++    size_t out_pos = 0;
++    pos = 23;
++    for (unsigned int a = 0; a < num_arrays; ++a) {
++        const unsigned int nal_type = hvcc_body[pos] & 0x3Fu;
++        const unsigned int num_nalus = ((unsigned int)hvcc_body[pos + 1] << 8) | (unsigned int)hvcc_body[pos + 2];
++        pos += 3;
++        for (unsigned int n = 0; n < num_nalus; ++n) {
++            const size_t nalu_len = ((size_t)hvcc_body[pos] << 8) | (size_t)hvcc_body[pos + 1];
++            pos += 2;
++            if (nal_type == 32u || nal_type == 33u || nal_type == 34u) {
++                buf[out_pos + 0] = 0;
++                buf[out_pos + 1] = 0;
++                buf[out_pos + 2] = 0;
++                buf[out_pos + 3] = 1;
++                memcpy(buf + out_pos + 4, hvcc_body + pos, nalu_len);
++                out_pos += 4 + nalu_len;
++            }
++            pos += nalu_len;
++        }
++    }
++
++    *out_buf = buf;
++    *out_len = out_pos;
++    return 1;
++}
++
+ static THREAD_RETVAL
+ raop_rtp_mirror_thread(void *arg)
+ {
+@@ -612,7 +736,7 @@
+                     free(payload_in);
+                     free(payload);
+                 } else if ((payloadtype & 255) == 1) {
+-                    if (packet[6] == 0x56) {
++                    if (packet[6] == 0x56 || packet[6] == 0x5e) {
+                         if (!sender_paused && raop_rtp_mirror->callbacks.video_set_sender_paused) {
+                             raop_rtp_mirror->callbacks.video_set_sender_paused(
+                                 raop_rtp_mirror->callbacks.cls, 1,
+@@ -623,7 +747,7 @@
+                         logger_log(raop_rtp_mirror->logger, LOGGER_INFO,
+                                    "Mirror video stream paused by sender (option=0x%04x, payload=%d)",
+                                    (unsigned short)payloadoption, payloadsize);
+-                    } else if (packet[6] == 0x16) {
++                    } else if (packet[6] == 0x16 || packet[6] == 0x1e) {
+                         if (sender_paused && raop_rtp_mirror->callbacks.video_set_sender_paused) {
+                             raop_rtp_mirror->callbacks.video_set_sender_paused(
+                                 raop_rtp_mirror->callbacks.cls, 0,
+@@ -671,6 +795,31 @@
+                         readstart = 0;
+                         pts_base = 0;
+                         pts = 0;
++                        continue;
++                    }
++                    if (payloadsize >= 8 && memcmp(payload + 4, "hvc1", 4) == 0) {
++                        unsigned char* hevc_params = NULL;
++                        size_t hevc_params_len = 0;
++                        if (mirror_extract_hevc_param_sets(payload, (size_t)payloadsize, &hevc_params, &hevc_params_len)) {
++                            logger_log(raop_rtp_mirror->logger, LOGGER_INFO,
++                                       "Extracted HEVC VPS/SPS/PPS parameter sets (%zu bytes from %d-byte hvc1 payload)",
++                                       hevc_params_len, payloadsize);
++                            h264_decode_struct hevc_data;
++                            hevc_data.data_len = (int)hevc_params_len;
++                            hevc_data.data = hevc_params;
++                            hevc_data.frame_type = 0;
++                            hevc_data.pts = 0;
++                            raop_rtp_mirror->callbacks.video_process(
++                                raop_rtp_mirror->callbacks.cls, &hevc_data,
++                                raop_rtp_mirror->remoteName, raop_rtp_mirror->remoteDeviceId);
++                            free(hevc_params);
++                        } else {
++                            logger_log(raop_rtp_mirror->logger, LOGGER_INFO,
++                                       "Failed to parse HEVC hvc1/hvcC mirror codec payload (%d bytes)", payloadsize);
++                        }
++                        free(payload);
++                        memset(packet, 0, 128);
++                        readstart = 0;
+                         continue;
+                     }
+                     if (payloadsize < 11) {
+--- a/airplay2dll/src/FgAirplayServer.cpp
++++ b/airplay2dll/src/FgAirplayServer.cpp
+@@ -187,7 +187,7 @@
+ {
+ 	m_pCallback = callback;
+ 	const char* authPassword = (password != NULL && password[0] != '\0') ? password : NULL;
+-	m_compressedOnly = compressedOnly;
++	m_compressedOnly = compressedOnly || environmentFlagEnabled("MIRRORSIM_COMPRESSED_ONLY");
+ 
+ 	unsigned short raop_port = raopPort;
+ 	unsigned short airplay_port = airplayPort;
+--- a/tests/AirPlayLibSmokeTests/AirPlayLibSmokeTests.c
++++ b/tests/AirPlayLibSmokeTests/AirPlayLibSmokeTests.c
+@@ -93,7 +93,7 @@
+ 	plist_from_bin(body, (uint32_t)length, &info);
+ 	assert(info != NULL);
+ 	plist_get_uint_val(plist_dict_get_item(info, "features"), &value);
+-	assert(value == 0x5A7FFEE6ULL);
++	assert(value == 0x000004005A7FFEE6ULL);
+ 	display = plist_array_get_item(plist_dict_get_item(info, "displays"), 0);
+ 	assert(display != NULL);
+ 	plist_get_uint_val(plist_dict_get_item(display, "width"), &value);
+@@ -164,6 +164,136 @@
+ 	puts("Validated mirror pause/resume, interrupted-header recovery, and repeated stop.");
+ }
+ 
++typedef struct hevc_test_ctx_s {
++	HANDLE events[3]; /* 0=paused, 1=resumed, 2=video */
++	unsigned char received[256];
++	int received_len;
++} hevc_test_ctx_t;
++
++static void
++hevc_sender_state(void *cls, int paused, const char *name, const char *id)
++{
++	hevc_test_ctx_t *ctx = (hevc_test_ctx_t *)cls;
++	(void)name; (void)id;
++	SetEvent(ctx->events[paused ? 0 : 1]);
++}
++
++static void
++hevc_video_received(void *cls, h264_decode_struct *data, const char *name, const char *id)
++{
++	hevc_test_ctx_t *ctx = (hevc_test_ctx_t *)cls;
++	(void)name; (void)id;
++	if (data && data->data && data->data_len > 0 && data->data_len <= (int)sizeof(ctx->received)) {
++		memcpy(ctx->received, data->data, (size_t)data->data_len);
++		ctx->received_len = data->data_len;
++		SetEvent(ctx->events[2]);
++	}
++}
++
++static void
++check_mirror_hevc_hvc1(logger_t *logger)
++{
++	const unsigned char remote[] = {127, 0, 0, 1};
++	const unsigned char key[32] = {0};
++	hevc_test_ctx_t ctx = {0};
++	raop_callbacks_t callbacks = {0};
++	raop_rtp_mirror_t *mirror;
++	unsigned short data_port = 0, timing_port = 0;
++	unsigned char packet[128] = {0};
++	unsigned char hvc1_box[256] = {0};
++	const unsigned char vps[] = {0x40, 0x01, 0x0c, 0x01, 0xff, 0xff};
++	const unsigned char sps[] = {0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00};
++	const unsigned char pps[] = {0x44, 0x01, 0xc0, 0xf3, 0xc0};
++	size_t hvcc_pos = 86;
++	size_t p = hvcc_pos + 8;
++	size_t hvcc_size;
++	size_t total_box_size;
++	SOCKET client;
++	WSADATA wsa;
++	assert(WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
++	ctx.events[0] = CreateEvent(NULL, FALSE, FALSE, NULL);
++	ctx.events[1] = CreateEvent(NULL, FALSE, FALSE, NULL);
++	ctx.events[2] = CreateEvent(NULL, FALSE, FALSE, NULL);
++	assert(ctx.events[0] && ctx.events[1] && ctx.events[2]);
++
++	/* Build ISO BMFF hvc1 VisualSampleEntry (86-byte header) + hvcC child box */
++	memcpy(hvc1_box + 4, "hvc1", 4);
++	memcpy(hvc1_box + hvcc_pos + 4, "hvcC", 4);
++	hvc1_box[p + 0] = 1;  /* configurationVersion */
++	hvc1_box[p + 21] = 0xff; /* lengthSizeMinusOne = 3 */
++	hvc1_box[p + 22] = 3; /* numOfArrays: VPS, SPS, PPS */
++	p += 23;
++	/* VPS array */
++	hvc1_box[p++] = 0xa0; hvc1_box[p++] = 0x00; hvc1_box[p++] = 0x01;
++	hvc1_box[p++] = 0x00; hvc1_box[p++] = (unsigned char)sizeof(vps);
++	memcpy(hvc1_box + p, vps, sizeof(vps)); p += sizeof(vps);
++	/* SPS array */
++	hvc1_box[p++] = 0xa1; hvc1_box[p++] = 0x00; hvc1_box[p++] = 0x01;
++	hvc1_box[p++] = 0x00; hvc1_box[p++] = (unsigned char)sizeof(sps);
++	memcpy(hvc1_box + p, sps, sizeof(sps)); p += sizeof(sps);
++	/* PPS array */
++	hvc1_box[p++] = 0xa2; hvc1_box[p++] = 0x00; hvc1_box[p++] = 0x01;
++	hvc1_box[p++] = 0x00; hvc1_box[p++] = (unsigned char)sizeof(pps);
++	memcpy(hvc1_box + p, pps, sizeof(pps)); p += sizeof(pps);
++
++	hvcc_size = p - hvcc_pos;
++	total_box_size = p;
++	hvc1_box[0] = (unsigned char)((total_box_size >> 24) & 0xff);
++	hvc1_box[1] = (unsigned char)((total_box_size >> 16) & 0xff);
++	hvc1_box[2] = (unsigned char)((total_box_size >> 8) & 0xff);
++	hvc1_box[3] = (unsigned char)(total_box_size & 0xff);
++	hvc1_box[hvcc_pos + 0] = (unsigned char)((hvcc_size >> 24) & 0xff);
++	hvc1_box[hvcc_pos + 1] = (unsigned char)((hvcc_size >> 16) & 0xff);
++	hvc1_box[hvcc_pos + 2] = (unsigned char)((hvcc_size >> 8) & 0xff);
++	hvc1_box[hvcc_pos + 3] = (unsigned char)(hvcc_size & 0xff);
++
++	callbacks.cls = &ctx;
++	callbacks.video_set_sender_paused = hevc_sender_state;
++	callbacks.video_process = hevc_video_received;
++	mirror = raop_rtp_mirror_init(logger, &callbacks, remote, sizeof(remote), "smoke", "smoke", key, key, 9);
++	assert(mirror != NULL);
++	raop_rtp_start_mirror(mirror, 0, 9, &timing_port, &data_port);
++	assert(data_port != 0);
++	client = connect_local(data_port);
++
++	/* Pause with HEVC option 0x015e */
++	packet[4] = 1;
++	packet[6] = 0x5e;
++	packet[7] = 0x01;
++	assert(send(client, (const char *)packet, sizeof(packet), 0) == sizeof(packet));
++	assert(WaitForSingleObject(ctx.events[0], 3000) == WAIT_OBJECT_0);
++
++	/* Resume with HEVC option 0x011e + hvc1/hvcC payload */
++	packet[0] = (unsigned char)(total_box_size & 0xff);
++	packet[1] = (unsigned char)((total_box_size >> 8) & 0xff);
++	packet[2] = (unsigned char)((total_box_size >> 16) & 0xff);
++	packet[3] = (unsigned char)((total_box_size >> 24) & 0xff);
++	packet[6] = 0x1e;
++	packet[7] = 0x01;
++	assert(send(client, (const char *)packet, sizeof(packet), 0) == sizeof(packet));
++	assert(send(client, (const char *)hvc1_box, (int)total_box_size, 0) == (int)total_box_size);
++	assert(WaitForSingleObject(ctx.events[1], 3000) == WAIT_OBJECT_0);
++	assert(WaitForSingleObject(ctx.events[2], 3000) == WAIT_OBJECT_0);
++
++	{
++		const int expected_len = (int)(4 + sizeof(vps) + 4 + sizeof(sps) + 4 + sizeof(pps));
++		assert(ctx.received_len == expected_len);
++		assert(ctx.received[0] == 0 && ctx.received[1] == 0 && ctx.received[2] == 0 && ctx.received[3] == 1);
++		assert(memcmp(ctx.received + 4, vps, sizeof(vps)) == 0);
++		assert(memcmp(ctx.received + 4 + sizeof(vps) + 4, sps, sizeof(sps)) == 0);
++		assert(memcmp(ctx.received + 4 + sizeof(vps) + 4 + sizeof(sps) + 4, pps, sizeof(pps)) == 0);
++	}
++
++	closesocket(client);
++	raop_rtp_mirror_stop(mirror);
++	raop_rtp_mirror_destroy(mirror);
++	CloseHandle(ctx.events[0]);
++	CloseHandle(ctx.events[1]);
++	CloseHandle(ctx.events[2]);
++	WSACleanup();
++	puts("Validated HEVC hvc1/hvcC VPS+SPS+PPS extraction and 0x1e/0x5e pause/resume.");
++}
++
+ static void
+ write_log(void *context, int level, const char *message)
+ {
+@@ -203,6 +333,7 @@
+ 	raop_buffer_destroy(buffer);
+ 	check_receiver();
+ 	check_mirror_reconnect(logger);
++	check_mirror_hevc_hvc1(logger);
+ 	logger_destroy(logger);
+ 	puts("Validated production FFmpeg H.264 availability and AAC-ELD decoder initialization.");
+ 	return 0;

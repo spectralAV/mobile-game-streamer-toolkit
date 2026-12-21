@@ -7,6 +7,12 @@
 constexpr int kMaxAirPlayVideoDimension = 8192;
 constexpr uint64_t kMaxAirPlayPixelCount = 64ull * 1024ull * 1024ull;
 
+enum class AirPlayVideoCodec {
+  Unknown,
+  H264,
+  Hevc,
+};
+
 // Validates video dimensions: width and height must be positive, <= 8192,
 // and the total pixel count must be within safe limits (64 MP).
 bool airplay_is_valid_video_geometry(int width, int height);
@@ -17,6 +23,10 @@ bool airplay_is_valid_audio_frame(unsigned int sample_rate,
                                  unsigned short channels,
                                  unsigned short bits_per_sample,
                                  unsigned int data_len);
+
+// Detects whether an Annex B packet contains unambiguous H.264 or HEVC (H.265)
+// parameter sets (SPS/PPS for H.264, VPS/SPS/PPS for HEVC).
+AirPlayVideoCodec airplay_detect_video_codec(const uint8_t *data, size_t size);
 
 // Scans an H.264 Annex B stream for SPS (NAL unit type 7).
 bool airplay_h264_contains_sps(const uint8_t *data, size_t size);
@@ -43,4 +53,30 @@ std::vector<uint8_t> airplay_extract_sps_pps(const uint8_t *data, size_t size);
 std::vector<uint8_t> airplay_prepare_h264_packet(
     const uint8_t *data, size_t size, int is_key, bool config_pending,
     const std::vector<uint8_t> &cached_sps_pps);
+
+// HEVC (H.265) Annex B NAL unit helpers for AirPlay 2 Multi-Codec (>1080p / 4K).
+bool airplay_hevc_contains_vps(const uint8_t *data, size_t size);
+bool airplay_hevc_contains_sps(const uint8_t *data, size_t size);
+bool airplay_hevc_contains_pps(const uint8_t *data, size_t size);
+bool airplay_hevc_contains_irap(const uint8_t *data, size_t size);
+bool airplay_is_hevc_parameter_set_only(const uint8_t *data, size_t size);
+std::vector<uint8_t> airplay_extract_hevc_param_sets(const uint8_t *data,
+                                                     size_t size);
+std::vector<uint8_t> airplay_prepare_hevc_packet(
+    const uint8_t *data, size_t size, int is_key, bool config_pending,
+    const std::vector<uint8_t> &cached_param_sets);
+
+// Codec-agnostic dispatch helpers used by AirPlayRuntime.
+bool airplay_is_video_parameter_set_only(const uint8_t *data, size_t size,
+                                         AirPlayVideoCodec codec);
+bool airplay_video_contains_param_sets(const uint8_t *data, size_t size,
+                                       AirPlayVideoCodec codec);
+bool airplay_video_contains_keyframe(const uint8_t *data, size_t size,
+                                     AirPlayVideoCodec codec);
+std::vector<uint8_t> airplay_extract_video_param_sets(const uint8_t *data,
+                                                      size_t size,
+                                                      AirPlayVideoCodec codec);
+std::vector<uint8_t> airplay_prepare_video_packet(
+    const uint8_t *data, size_t size, int is_key, bool config_pending,
+    const std::vector<uint8_t> &cached_param_sets, AirPlayVideoCodec codec);
 

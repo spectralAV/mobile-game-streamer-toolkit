@@ -178,6 +178,20 @@ int main() {
                "RFC 6763 TXT wire format roundtrip entry count mismatch")) {
     return 1;
   }
+  auto has_txt = [](const std::vector<std::string> &entries,
+                    const std::string &needle) {
+    for (const auto &e : entries) {
+      if (e == needle) {
+        return true;
+      }
+    }
+    return false;
+  };
+  if (!require(has_txt(decoded_ap_txt, "features=0x5A7FFEE6,0x400") &&
+                   has_txt(decoded_raop_txt, "ft=0x5A7FFEE6,0x400"),
+               "AirPlay/RAOP DNS-SD TXT must advertise feature bit 42 (SupportsScreenMultiCodec)")) {
+    return 1;
+  }
 
   // Enumerate local active network interfaces (smoke check on Windows host)
   const auto ifaces = enumerate_airplay_network_interfaces();
@@ -260,6 +274,21 @@ int main() {
     return 1;
   }
 
-  std::cout << "PASS: AirPlay replay & DNS-SD per-interface binding verified.\n";
+  // 3. Verify FFmpeg HEVC (H.265) decoder is available for AirPlay >1080p/4K
+  const AVCodec *hevc_codec = avcodec_find_decoder(AV_CODEC_ID_HEVC);
+  if (!require(hevc_codec != nullptr,
+               "FFmpeg HEVC (H.265) decoder must be available for AirPlay 1440p/4K")) {
+    return 1;
+  }
+  AVCodecContext *hevc_dec = avcodec_alloc_context3(hevc_codec);
+  hevc_dec->flags |= AV_CODEC_FLAG_LOW_DELAY;
+  if (!require(avcodec_open2(hevc_dec, hevc_codec, nullptr) == 0,
+               "open HEVC (H.265) decoder for AirPlay multi-codec")) {
+    avcodec_free_context(&hevc_dec);
+    return 1;
+  }
+  avcodec_free_context(&hevc_dec);
+
+  std::cout << "PASS: AirPlay H.264/HEVC replay & DNS-SD per-interface binding verified.\n";
   return 0;
 }

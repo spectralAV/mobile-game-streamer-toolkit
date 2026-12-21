@@ -4,6 +4,27 @@ All notable changes to **Mobile Game Streamer Toolkit (`obs-scrcpy-source`)** ar
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.2] - 2026-12-21
+
+### Fixed
+- **Apple AirPlay Source 1440p / 4K / Portrait 2K & 4K Resolutions (AirPlay 2 H.265/HEVC Multi-Codec Support)**:
+  - Enabled AirPlay 2 **`SupportsScreenMultiCodec` (feature bit 42: `0x5A7FFEE6,0x400`)** across `airplay2dll.dll` (`docs/airplayserver-hevc-multicodec.patch`) and per-interface Bonjour advertisement (`src/airplay-dnssd.cpp`), fixing modern iOS devices sending empty `option=0x0116, payload=0` codec headers whenever target canvas resolution exceeded `1080p`.
+  - Added ISO BMFF `hvc1`/`hvcC` **HEVC VPS/SPS/PPS** extraction and `0x011e`/`0x015e` HEVC resume/pause handling in `airplay2dll.dll`, plus `MIRRORSIM_COMPRESSED_ONLY=1` support to avoid redundant CPU decoding when OBS decodes via D3D11VA.
+  - Added automatic **H.264 / H.265 (HEVC)** Annex-B codec detection, parameter-set extraction/prepending, and **D3D11VA Zero-Copy GPU HEVC decoding** (with automatic software fallback) in `src/airplay-h264.cpp` and `src/airplay-runtime.cpp`.
+  - Scoped the AirPlay parameter-set disk cache by codec + target canvas dimensions and cleared cached parameter sets on stop/disconnect so switching between `1080p`, `1440p`, `4K`, `Portrait 2K`, and `Portrait 4K` never poisons the decoder with stale SPS/PPS.
+  - Guarded `ObsVideoPresenter` against zero-dimension sprite draws and expanded `airplay-h264-test` & `airplay-replay-integration-test` for HEVC coverage.
+- **scrcpy Portrait / Landscape Orientation Framing (Parity with Apple AirPlay Source)**:
+  - Added an **Orientation / framing mode** (`orientation_mode`) setting on **scrcpy Device Source** with zero-copy GPU aspect-ratio fitting in `ObsVideoPresenter` (`src/video-fit.h`, `src/obs-video-presenter.cpp`).
+  - Defaults to **Fit inside landscape frame** (`fit_landscape`): keeps the OBS source locked to the device's landscape bounding box (`max(w,h) x min(w,h)`) so rotating an Android phone to vertical centers the full portrait screen cleanly with transparent margins instead of overflowing and cutting off the bottom half of the screen on 16:9 canvases. Also supports **Fit inside portrait frame** (`fit_portrait` for 9:16 vertical streams) and **Dynamic native size** (`native`), switching live without restarting scrcpy.
+  - Added localized strings across all 10 plugin locales and unit test coverage in `tests/scrcpy-command-test.cpp`.
+- **Eliminated Repeated iOS "Trust This Computer?" Prompts on Reverse Tether Start & Stock Revert**:
+  - Updated `DisablePhotoInterface()` in `src/iphone-tether.cpp` to pre-disable **both live and phantom** Apple `MI_00` (PTP) devnodes (`USB\VID_05AC&PID_xxxx&MI_00` and `USB\VID_05AC&PID_xxxx&REV_*&MI_00` via `CONFIGFLAG_DISABLED`) before toggling `usbccgp` CDC Union enumeration so Windows WPD never opens a PTP session on an unvalidated USB connection while `Apple Mobile Device Service` (`AMDS`) is paused.
+  - Fixed `StopShare()` and recovery resets to send Apple **`SET_MODE 1`** (initial stock 4-config mode) instead of `SET_MODE 2` (Valeria 5-config mode), detaching `UpperFilters=libusb0` and `EnumeratorClass` beforehand so the hardware USB reconnect returns directly to clean stock Apple mode (`MI_00` + `MI_01` only, `OriginalConfigurationValue=2`) without stopping `AMDS` or leaving orphaned Config 5 devices.
+  - Kept `AMDS` paused in a single clean RAII transition (`ScopedAmdsPause`) across `RestartDeviceNode` -> `SET_MODE 3` on start so `AMDS` is never interrupted mid-TLS-handshake.
+  - Added `WaitForAppleMobileDevicePreflight()` querying local `usbmuxd` (`127.0.0.1:27015` `ListDevices`) during `StopShare()` so `MI_00` (PTP) is re-enabled **only after** `AMDS` completes `AMDevicePreflightOperation` (`TrustedHostAttached = true`), preventing Windows Photos/WPD from racing ahead of `AMDS` and triggering repeated trust prompts on revert.
+  - Added unit test coverage for `UsbmuxListDevicesContainsSerial()` in `tests/tether-protocol-and-schema-test.cpp`.
+- **Prevented `tether_helper.log` Unbounded Growth**: Deduplicated repetitive per-second `FindNcmAdapter` / `FindActiveUplink` / `STATUS` polling log lines in `src/iphone-tether.cpp` and `src/iphone-tether-helper.cpp`.
+
 ## [1.0.1] - 2026-12-21
 
 ### Fixed

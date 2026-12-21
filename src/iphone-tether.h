@@ -45,6 +45,8 @@ uint32_t SelectAppleNcmConfigIndex(
 std::wstring BuildDriverSoftwareClassKeyPath(const std::wstring &driver_value);
 int ComputeAppleNcmAdapterScore(bool matches_pid, bool is_up, bool is_usbncm,
                                 bool is_mi_04, int suffix_num);
+bool UsbmuxListDevicesContainsSerial(const std::string &plist_xml,
+                                     const std::string &usb_instance_id);
 std::string EscapeJsonString(const std::string &raw);
 std::string UnescapeJsonString(const std::string &escaped);
 
@@ -106,12 +108,16 @@ private:
   bool SetRegistryConfigIndex(const std::wstring &phone_id, uint32_t orig_idx, uint32_t alt_idx);
   bool RemoveRegistryConfigIndex(const std::wstring &phone_id);
   void RemoveAllRegistryConfigIndices(bool full_revert);
-  bool RestartDeviceNode(const std::wstring &phone_id);
-  bool EnsureLibusbFilterAttached(const std::wstring &phone_id);
+  bool RestartDeviceNode(const std::wstring &phone_id, bool manage_amds = true);
+  bool EnsureLibusbFilterAttached(const std::wstring &phone_id, bool manage_amds = true);
   bool DetachAllLibusbFilters();
   bool SetCdcUnionEnumerator(const std::wstring &phone_id, bool enable, bool *changed_out = nullptr);
   bool ClearAllCdcUnionEnumerators();
   bool HasPresentAppleCdcUnionChild(uint16_t target_pid);
+  bool HasPresentAppleExtraConfigChildren(uint16_t target_pid);
+  bool IsAppleDeviceVisibleInLibusb(uint16_t target_pid);
+  void RestartPresentAppleUsbmuxChild(uint16_t target_pid);
+  bool WaitForAppleMobileDevicePreflight(const std::wstring &phone_id, int timeout_ms);
   void EnablePresentAppleNcmChildren(uint16_t target_pid, bool disabled_only = false);
   bool PerformModeSwitch(int target_mode, const std::wstring &phone_id, std::string &error_msg);
   bool FindNcmAdapter(std::wstring &adapter_name, std::wstring &adapter_desc, uint32_t &if_index, bool &is_up, uint16_t expected_pid = 0);
@@ -138,6 +144,8 @@ private:
   uint32_t current_adapter_if_index_ = 0;
   std::string current_leased_ip_;
   std::string last_error_;
+  std::string last_logged_ncm_key_;
+  std::string last_logged_uplink_key_;
 
   uint64_t last_rx_bytes_ = 0;
   uint64_t last_tx_bytes_ = 0;

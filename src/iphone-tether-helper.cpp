@@ -168,7 +168,9 @@ int RunPipeServer()
         cmd.pop_back();
       }
 
-      LogMsg("Received command: " + cmd);
+      if (cmd != "STATUS") {
+        LogMsg("Received command: " + cmd);
+      }
 
       std::string response;
       if (cmd == "START" || cmd.rfind("START ", 0) == 0) {

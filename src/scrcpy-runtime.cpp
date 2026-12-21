@@ -695,7 +695,12 @@ bool post_bridge_raw_frame(const std::vector<uint8_t> &frame, int width,
 } // namespace
 
 ScrcpyRuntime::ScrcpyRuntime(obs_source_t *source)
-    : source_(source), presenter_(std::make_unique<ObsVideoPresenter>()) {}
+    : source_(source), presenter_(std::make_unique<ObsVideoPresenter>())
+{
+  if (presenter_) {
+    presenter_->set_fit_mode(fit_mode_.load());
+  }
+}
 
 ScrcpyRuntime::~ScrcpyRuntime() { stop(); }
 
@@ -723,9 +728,18 @@ StreamTelemetrySnapshot ScrcpyRuntime::telemetry_snapshot() const {
   return telemetry_;
 }
 
+void ScrcpyRuntime::set_orientation_mode(const std::string &mode) {
+  const VideoFitMode parsed = parse_video_fit_mode(mode);
+  fit_mode_.store(parsed);
+  if (presenter_) {
+    presenter_->set_fit_mode(parsed);
+  }
+}
+
 void ScrcpyRuntime::start(const ScrcpySettings &settings) {
   stop();
   settings_ = settings;
+  set_orientation_mode(settings_.orientation_mode);
   server_version_.clear();
   stopping_ = false;
   video_stream_ended_ = false;
@@ -788,9 +802,15 @@ void ScrcpyRuntime::stop() {
   cleanup();
 }
 
-uint32_t ScrcpyRuntime::width() const { return width_.load(); }
+uint32_t ScrcpyRuntime::width() const {
+  return compute_video_fit_rect(width_.load(), height_.load(), fit_mode_.load())
+      .canvas_w;
+}
 
-uint32_t ScrcpyRuntime::height() const { return height_.load(); }
+uint32_t ScrcpyRuntime::height() const {
+  return compute_video_fit_rect(width_.load(), height_.load(), fit_mode_.load())
+      .canvas_h;
+}
 
 void ScrcpyRuntime::output_disconnected_frame() {
   if (stopping_ || !settings_.show_disconnected_frame || !presenter_) {
@@ -802,13 +822,15 @@ void ScrcpyRuntime::output_disconnected_frame() {
     return;
   }
 
+  const uint32_t out_w = width();
+  const uint32_t out_h = height();
   ScrcpyDisconnectedFrame disconnected =
-      make_scrcpy_disconnected_frame(width_.load(), height_.load());
+      make_scrcpy_disconnected_frame(out_w, out_h);
   if (disconnected.bgra.empty()) {
     disconnected_frame_visible_ = false;
     blog(LOG_WARNING,
          "[obs-scrcpy-source] could not create disconnected frame for %ux%u",
-         width_.load(), height_.load());
+         out_w, out_h);
     return;
   }
 

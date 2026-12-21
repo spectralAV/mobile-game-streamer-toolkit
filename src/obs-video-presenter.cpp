@@ -448,13 +448,26 @@ void ObsVideoPresenter::render_gpu_zero_copy(gs_effect_t *effect)
   }
 
   if (gs_texture_acquire_sync(slot.texture, 0, 16) == 0) {
-    gs_eparam_t *image =
-        effect ? gs_effect_get_param_by_name(effect, "image") : nullptr;
-    if (image) {
-      gs_effect_set_texture(image, slot.texture);
-      gs_draw_sprite(slot.texture, 0, view.width, view.height);
-    } else {
-      obs_source_draw(slot.texture, 0, 0, view.width, view.height, false);
+    const VideoFitRect rect =
+        compute_video_fit_rect(view.width, view.height, fit_mode_.load());
+    if (rect.dst_w > 0 && rect.dst_h > 0) {
+      gs_eparam_t *image =
+          effect ? gs_effect_get_param_by_name(effect, "image") : nullptr;
+      if (image) {
+        gs_effect_set_texture(image, slot.texture);
+        if (rect.dst_x != 0 || rect.dst_y != 0) {
+          gs_matrix_push();
+          gs_matrix_translate3f(static_cast<float>(rect.dst_x),
+                                static_cast<float>(rect.dst_y), 0.0f);
+          gs_draw_sprite(slot.texture, 0, rect.dst_w, rect.dst_h);
+          gs_matrix_pop();
+        } else {
+          gs_draw_sprite(slot.texture, 0, rect.dst_w, rect.dst_h);
+        }
+      } else {
+        obs_source_draw(slot.texture, rect.dst_x, rect.dst_y, rect.dst_w,
+                        rect.dst_h, false);
+      }
     }
     gs_texture_release_sync(slot.texture, 0);
   }
@@ -505,13 +518,27 @@ void ObsVideoPresenter::render_cpu_bgra(gs_effect_t *effect)
     return;
   }
 
+  const VideoFitRect rect =
+      compute_video_fit_rect(w, h, fit_mode_.load());
+  if (rect.dst_w == 0 || rect.dst_h == 0) {
+    return;
+  }
   gs_eparam_t *image =
       effect ? gs_effect_get_param_by_name(effect, "image") : nullptr;
   if (image) {
     gs_effect_set_texture(image, obs_cpu_tex_);
-    gs_draw_sprite(obs_cpu_tex_, 0, w, h);
+    if (rect.dst_x != 0 || rect.dst_y != 0) {
+      gs_matrix_push();
+      gs_matrix_translate3f(static_cast<float>(rect.dst_x),
+                            static_cast<float>(rect.dst_y), 0.0f);
+      gs_draw_sprite(obs_cpu_tex_, 0, rect.dst_w, rect.dst_h);
+      gs_matrix_pop();
+    } else {
+      gs_draw_sprite(obs_cpu_tex_, 0, rect.dst_w, rect.dst_h);
+    }
   } else {
-    obs_source_draw(obs_cpu_tex_, 0, 0, w, h, false);
+    obs_source_draw(obs_cpu_tex_, rect.dst_x, rect.dst_y, rect.dst_w,
+                    rect.dst_h, false);
   }
 }
 

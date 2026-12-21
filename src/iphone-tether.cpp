@@ -309,6 +309,168 @@ int ComputeAppleNcmAdapterScore(bool matches_pid, bool is_up, bool is_usbncm,
          (is_usbncm ? 5000 : 0) + (is_mi_04 ? 2500 : 0) + suffix_num;
 }
 
+static std::string NormalizeAppleSerial(const std::string &raw)
+{
+  std::string tail = raw;
+  const size_t slash = tail.find_last_of('\\');
+  if (slash != std::string::npos) {
+    tail = tail.substr(slash + 1);
+  }
+  std::string norm;
+  norm.reserve(tail.size());
+  for (unsigned char c : tail) {
+    if (c == '-' || c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+      continue;
+    }
+    norm.push_back(static_cast<char>(tolower(c)));
+  }
+  return norm;
+}
+
+static std::string ExtractPlistStringForKey(const std::string &block, const std::string &key)
+{
+  const std::string needle = "<key>" + key + "</key>";
+  const size_t kpos = block.find(needle);
+  if (kpos == std::string::npos) {
+    return {};
+  }
+  size_t pos = kpos + needle.size();
+  while (pos < block.size() && (block[pos] == ' ' || block[pos] == '\t' || block[pos] == '\r' || block[pos] == '\n')) {
+    ++pos;
+  }
+  const std::string open_tag = "<string>";
+  const std::string close_tag = "</string>";
+  if (block.compare(pos, open_tag.size(), open_tag) != 0) {
+    return {};
+  }
+  pos += open_tag.size();
+  const size_t end = block.find(close_tag, pos);
+  if (end == std::string::npos) {
+    return {};
+  }
+  return block.substr(pos, end - pos);
+}
+
+bool UsbmuxListDevicesContainsSerial(const std::string &plist_xml,
+                                     const std::string &usb_instance_id)
+{
+  const std::string expected = NormalizeAppleSerial(usb_instance_id);
+  const std::string props_key = "<key>Properties</key>";
+  size_t search_pos = 0;
+  while (true) {
+    const size_t pk = plist_xml.find(props_key, search_pos);
+    if (pk == std::string::npos) {
+      break;
+    }
+    const size_t dict_start = plist_xml.find("<dict>", pk + props_key.size());
+    if (dict_start == std::string::npos) {
+      break;
+    }
+    const size_t dict_end = plist_xml.find("</dict>", dict_start);
+    if (dict_end == std::string::npos) {
+      break;
+    }
+    const std::string props_block = plist_xml.substr(dict_start, dict_end - dict_start);
+    search_pos = dict_end + 7;
+
+    const std::string conn_type = ExtractPlistStringForKey(props_block, "ConnectionType");
+    if (conn_type != "USB") {
+      continue;
+    }
+    const std::string serial = NormalizeAppleSerial(ExtractPlistStringForKey(props_block, "SerialNumber"));
+    if (serial.empty()) {
+      continue;
+    }
+    if (expected.empty() || serial == expected) {
+      return true;
+    }
+  }
+  return false;
+}
+
+class ScopedAmdsPause {
+public:
+  ScopedAmdsPause() = default;
+  ~ScopedAmdsPause() { Restore(); }
+
+  ScopedAmdsPause(const ScopedAmdsPause &) = delete;
+  ScopedAmdsPause &operator=(const ScopedAmdsPause &) = delete;
+
+  void Pause(const std::string &reason)
+  {
+    if (paused_) {
+      return;
+    }
+    scm_ = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!scm_) {
+      return;
+    }
+    svc_ = OpenServiceW(scm_, L"Apple Mobile Device Service",
+                        SERVICE_STOP | SERVICE_START | SERVICE_QUERY_STATUS);
+    if (!svc_) {
+      CloseServiceHandle(scm_);
+      scm_ = nullptr;
+      return;
+    }
+    existed_ = true;
+    SERVICE_STATUS_PROCESS ssp = {};
+    DWORD bytesNeeded = 0;
+    if (QueryServiceStatusEx(svc_, SC_STATUS_PROCESS_INFO, (LPBYTE)&ssp, sizeof(ssp), &bytesNeeded) &&
+        ssp.dwCurrentState != SERVICE_STOPPED) {
+      LogTether(reason + ": temporarily pausing Apple Mobile Device Service to release MI_01 handle...");
+      SERVICE_STATUS stopStatus = {};
+      ControlService(svc_, SERVICE_CONTROL_STOP, &stopStatus);
+      for (int waitIdx = 0; waitIdx < 35; ++waitIdx) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        if (QueryServiceStatusEx(svc_, SC_STATUS_PROCESS_INFO, (LPBYTE)&ssp, sizeof(ssp), &bytesNeeded) &&
+            ssp.dwCurrentState == SERVICE_STOPPED) {
+          break;
+        }
+      }
+      if (ssp.dwCurrentState != SERVICE_STOPPED) {
+        RunHiddenCommand(L"taskkill.exe /F /IM AppleMobileDeviceService.exe");
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+      }
+      paused_ = true;
+    }
+  }
+
+  void Restore()
+  {
+    if (svc_) {
+      if (paused_) {
+        SERVICE_STATUS_PROCESS ssp = {};
+        DWORD bytesNeeded = 0;
+        if (QueryServiceStatusEx(svc_, SC_STATUS_PROCESS_INFO, (LPBYTE)&ssp, sizeof(ssp), &bytesNeeded) &&
+            ssp.dwCurrentState != SERVICE_RUNNING && ssp.dwCurrentState != SERVICE_START_PENDING) {
+          StartServiceW(svc_, 0, nullptr);
+          for (int waitIdx = 0; waitIdx < 25; ++waitIdx) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            if (QueryServiceStatusEx(svc_, SC_STATUS_PROCESS_INFO, (LPBYTE)&ssp, sizeof(ssp), &bytesNeeded) &&
+                ssp.dwCurrentState == SERVICE_RUNNING) {
+              break;
+            }
+          }
+        }
+      }
+      CloseServiceHandle(svc_);
+      svc_ = nullptr;
+    }
+    if (scm_) {
+      CloseServiceHandle(scm_);
+      scm_ = nullptr;
+    }
+    paused_ = false;
+    existed_ = false;
+  }
+
+private:
+  SC_HANDLE scm_ = nullptr;
+  SC_HANDLE svc_ = nullptr;
+  bool existed_ = false;
+  bool paused_ = false;
+};
+
 std::string EscapeJsonString(const std::string &raw)
 {
   std::string out;
@@ -605,23 +767,37 @@ bool IPhoneTetherManager::DisablePhotoInterface()
 {
   std::vector<std::wstring> ptp_ids;
   FindAllPtpInterfaces(ptp_ids);
-  size_t disabled_count = 0;
+  size_t disabled_live = 0;
+  size_t disabled_phantom = 0;
   for (const auto &id : ptp_ids) {
-    DEVNODE dn;
+    DEVNODE dn = 0;
     if (CM_Locate_DevNodeW(&dn, (DEVINSTID_W)id.c_str(), CM_LOCATE_DEVNODE_NORMAL) == CR_SUCCESS) {
       ULONG st = 0, prob = 0;
       if (CM_Get_DevNode_Status(&st, &prob, dn, 0) == CR_SUCCESS && prob != CM_PROB_DISABLED) {
         CM_Disable_DevNode(dn, CM_DISABLE_UI_NOT_OK);
         std::wstring cmd = L"pnputil.exe /disable-device \"" + id + L"\"";
         RunHiddenCommand(cmd);
-        ++disabled_count;
+        ++disabled_live;
+      }
+    } else if (CM_Locate_DevNodeW(&dn, (DEVINSTID_W)id.c_str(), CM_LOCATE_DEVNODE_PHANTOM) == CR_SUCCESS) {
+      // Also pre-disable phantom MI_00 devnodes (e.g. REV_1404&MI_00 or stock MI_00) so Windows WPD
+      // never opens a PTP session on arrival while AMDS is paused or before trust preflight finishes!
+      ULONG cfgFlags = 0;
+      ULONG cfgLen = sizeof(cfgFlags);
+      if (CM_Get_DevNode_Registry_PropertyW(dn, CM_DRP_CONFIGFLAGS, nullptr, &cfgFlags, &cfgLen, 0) == CR_SUCCESS &&
+          (cfgFlags & CONFIGFLAG_DISABLED) == 0) {
+        cfgFlags |= CONFIGFLAG_DISABLED;
+        if (CM_Set_DevNode_Registry_PropertyW(dn, CM_DRP_CONFIGFLAGS, &cfgFlags, sizeof(cfgFlags), 0) == CR_SUCCESS) {
+          ++disabled_phantom;
+        }
       }
     }
   }
-  if (disabled_count > 0) {
-    LogTether("DisablePhotoInterface: disabled " + std::to_string(disabled_count) + " live PTP devnodes.");
+  if (disabled_live > 0 || disabled_phantom > 0) {
+    LogTether("DisablePhotoInterface: disabled " + std::to_string(disabled_live) +
+              " live and " + std::to_string(disabled_phantom) + " phantom PTP devnodes.");
   }
-  return disabled_count > 0;
+  return (disabled_live + disabled_phantom) > 0;
 }
 
 void IPhoneTetherManager::RemoveAllRegistryConfigIndices(bool /*full_revert*/)
@@ -754,7 +930,7 @@ bool IPhoneTetherManager::RemoveRegistryConfigIndex(const std::wstring &phone_id
   return SetRegistryConfigIndex(phone_id, kSafeIndex, 0);
 }
 
-bool IPhoneTetherManager::RestartDeviceNode(const std::wstring &phone_id)
+bool IPhoneTetherManager::RestartDeviceNode(const std::wstring &phone_id, bool manage_amds)
 {
   if (phone_id.empty()) {
     return false;
@@ -764,60 +940,10 @@ bool IPhoneTetherManager::RestartDeviceNode(const std::wstring &phone_id)
   // Otherwise AppleMobileDeviceService.exe holds an open handle to child MI_01 (AppleUsbMux) and
   // causes Windows Kernel-PnP (Event ID 225) to veto the devnode restart with DN_NEED_RESTART,
   // preventing libusb0.sys from loading into (or unloading from) the composite device stack.
-  SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
-  SC_HANDLE amdsSvc = nullptr;
-  bool amdsExisted = false;
-  if (scm) {
-    amdsSvc = OpenServiceW(scm, L"Apple Mobile Device Service", SERVICE_STOP | SERVICE_START | SERVICE_QUERY_STATUS);
-    if (amdsSvc) {
-      amdsExisted = true;
-      SERVICE_STATUS_PROCESS ssp = {};
-      DWORD bytesNeeded = 0;
-      if (QueryServiceStatusEx(amdsSvc, SC_STATUS_PROCESS_INFO, (LPBYTE)&ssp, sizeof(ssp), &bytesNeeded) &&
-          ssp.dwCurrentState != SERVICE_STOPPED) {
-        LogTether("RestartDeviceNode: temporarily stopping Apple Mobile Device Service to release MI_01 handle...");
-        SERVICE_STATUS stopStatus = {};
-        ControlService(amdsSvc, SERVICE_CONTROL_STOP, &stopStatus);
-        for (int waitIdx = 0; waitIdx < 35; ++waitIdx) {
-          std::this_thread::sleep_for(std::chrono::milliseconds(100));
-          if (QueryServiceStatusEx(amdsSvc, SC_STATUS_PROCESS_INFO, (LPBYTE)&ssp, sizeof(ssp), &bytesNeeded) &&
-              ssp.dwCurrentState == SERVICE_STOPPED) {
-            break;
-          }
-        }
-        if (ssp.dwCurrentState != SERVICE_STOPPED) {
-          RunHiddenCommand(L"taskkill.exe /F /IM AppleMobileDeviceService.exe");
-          std::this_thread::sleep_for(std::chrono::milliseconds(300));
-        }
-      }
-    }
+  ScopedAmdsPause amdsPause;
+  if (manage_amds) {
+    amdsPause.Pause("RestartDeviceNode");
   }
-
-  auto restoreAmds = [&]() {
-    if (amdsSvc) {
-      if (amdsExisted) {
-        SERVICE_STATUS_PROCESS ssp = {};
-        DWORD bytesNeeded = 0;
-        if (QueryServiceStatusEx(amdsSvc, SC_STATUS_PROCESS_INFO, (LPBYTE)&ssp, sizeof(ssp), &bytesNeeded) &&
-            ssp.dwCurrentState != SERVICE_RUNNING && ssp.dwCurrentState != SERVICE_START_PENDING) {
-          StartServiceW(amdsSvc, 0, nullptr);
-          for (int waitIdx = 0; waitIdx < 20; ++waitIdx) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
-            if (QueryServiceStatusEx(amdsSvc, SC_STATUS_PROCESS_INFO, (LPBYTE)&ssp, sizeof(ssp), &bytesNeeded) &&
-                ssp.dwCurrentState == SERVICE_RUNNING) {
-              break;
-            }
-          }
-        }
-      }
-      CloseServiceHandle(amdsSvc);
-      amdsSvc = nullptr;
-    }
-    if (scm) {
-      CloseServiceHandle(scm);
-      scm = nullptr;
-    }
-  };
 
   LogTether("RestartDeviceNode: restarting " + WideToUtf8(phone_id));
   std::wstring cmd = L"pnputil.exe /restart-device \"" + phone_id + L"\"";
@@ -866,11 +992,13 @@ bool IPhoneTetherManager::RestartDeviceNode(const std::wstring &phone_id)
     }
   }
 
-  restoreAmds();
+  if (manage_amds) {
+    amdsPause.Restore();
+  }
   return settled;
 }
 
-bool IPhoneTetherManager::EnsureLibusbFilterAttached(const std::wstring &phone_id)
+bool IPhoneTetherManager::EnsureLibusbFilterAttached(const std::wstring &phone_id, bool manage_amds)
 {
   if (phone_id.empty()) {
     return false;
@@ -1011,7 +1139,7 @@ bool IPhoneTetherManager::EnsureLibusbFilterAttached(const std::wstring &phone_i
   LogTether(std::string(alreadyInReg ? "UpperFilters=libusb0 already in registry for "
                                      : "Session-only UpperFilters=libusb0 attached to composite parent ") +
             WideToUtf8(phone_id) + "; restarting devnode to activate libusb0 filter...");
-  RestartDeviceNode(phone_id);
+  RestartDeviceNode(phone_id, manage_amds);
 
   // Ensure libusb0 kernel service is started and poll briefly for libusb0 bus enumeration
   SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
@@ -1372,6 +1500,217 @@ bool IPhoneTetherManager::HasPresentAppleCdcUnionChild(uint16_t target_pid)
   return false;
 }
 
+bool IPhoneTetherManager::HasPresentAppleExtraConfigChildren(uint16_t target_pid)
+{
+  ULONG len = 0;
+  if (CM_Get_Device_ID_List_SizeW(&len, L"USB", CM_GETIDLIST_FILTER_ENUMERATOR) != CR_SUCCESS || len <= 1) {
+    return false;
+  }
+
+  std::vector<wchar_t> buffer(len);
+  if (CM_Get_Device_ID_ListW(L"USB", buffer.data(), len, CM_GETIDLIST_FILTER_ENUMERATOR) != CR_SUCCESS) {
+    return false;
+  }
+
+  for (const wchar_t *p = buffer.data(); *p; p += wcslen(p) + 1) {
+    std::wstring s = p;
+    if (!IsAppleMobileChildId(s)) {
+      continue;
+    }
+    uint16_t pid = 0;
+    if (target_pid != 0 && ExtractUsbPid(s, pid) && pid != target_pid) {
+      continue;
+    }
+    if (!CaseInsensitiveContains(s, L"MI_02") &&
+        !CaseInsensitiveContains(s, L"MI_03") &&
+        !CaseInsensitiveContains(s, L"MI_04") &&
+        !CaseInsensitiveContains(s, L"MI_05") &&
+        !CaseInsensitiveContains(s, L"CDC_0D")) {
+      continue;
+    }
+    DEVNODE dn = 0;
+    if (CM_Locate_DevNodeW(&dn, (DEVINSTID_W)p, CM_LOCATE_DEVNODE_NORMAL) == CR_SUCCESS) {
+      ULONG st = 0, prob = 0;
+      if (CM_Get_DevNode_Status(&st, &prob, dn, 0) == CR_SUCCESS) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool IPhoneTetherManager::IsAppleDeviceVisibleInLibusb(uint16_t target_pid)
+{
+  if (!EnsureLibusbLoaded() || !fn_usb_find_busses || !fn_usb_find_devices || !fn_usb_get_busses) {
+    return false;
+  }
+  fn_usb_find_busses();
+  fn_usb_find_devices();
+  struct usb_bus *busses = fn_usb_get_busses();
+  for (struct usb_bus *bus = busses; bus; bus = bus->next) {
+    for (struct usb_device *dev = bus->devices; dev; dev = dev->next) {
+      if (dev->descriptor.idVendor == 0x05AC && IsAppleMobileDevicePid(dev->descriptor.idProduct)) {
+        if (target_pid == 0 || dev->descriptor.idProduct == target_pid) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+void IPhoneTetherManager::RestartPresentAppleUsbmuxChild(uint16_t target_pid)
+{
+  ULONG len = 0;
+  if (CM_Get_Device_ID_List_SizeW(&len, L"USB", CM_GETIDLIST_FILTER_ENUMERATOR) != CR_SUCCESS || len <= 1) {
+    return;
+  }
+
+  std::vector<wchar_t> buffer(len);
+  if (CM_Get_Device_ID_ListW(L"USB", buffer.data(), len, CM_GETIDLIST_FILTER_ENUMERATOR) != CR_SUCCESS) {
+    return;
+  }
+
+  for (const wchar_t *p = buffer.data(); *p; p += wcslen(p) + 1) {
+    std::wstring s = p;
+    if (!IsAppleMobileChildId(s) || !CaseInsensitiveContains(s, L"MI_01")) {
+      continue;
+    }
+    uint16_t pid = 0;
+    if (target_pid != 0 && ExtractUsbPid(s, pid) && pid != target_pid) {
+      continue;
+    }
+    DEVNODE dn = 0;
+    if (CM_Locate_DevNodeW(&dn, (DEVINSTID_W)p, CM_LOCATE_DEVNODE_NORMAL) == CR_SUCCESS) {
+      LogTether("Restarting MI_01 (AppleUsbMux) child so running AMDS receives arrival notification: " + WideToUtf8(s));
+      std::wstring cmd = L"pnputil.exe /restart-device \"" + s + L"\"";
+      RunHiddenCommand(cmd);
+      break;
+    }
+  }
+}
+
+bool IPhoneTetherManager::WaitForAppleMobileDevicePreflight(const std::wstring &phone_id, int timeout_ms)
+{
+  // AppleMobileDeviceService (usbmuxd on 127.0.0.1:27015) runs AMDevicePreflightOperation
+  // (ValidatePair + TLS StartSession + USBHeartbeat) on USB attach, and ONLY publishes the
+  // device in ListDevices AFTER preflight succeeds and iOS marks TrustedHostAttached=true.
+  // Waiting here before re-enabling MI_00 (PTP) stops Windows WPD from opening PTP on an
+  // unvalidated USB session and triggering repeated "Trust This Computer?" prompts.
+  WSADATA wsa = {};
+  if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+    return false;
+  }
+
+  const std::string target_id_utf8 = WideToUtf8(phone_id);
+  const std::string req_xml =
+      "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+      "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">"
+      "<plist version=\"1.0\"><dict>"
+      "<key>ClientVersionString</key><string>obs-scrcpy-source</string>"
+      "<key>MessageType</key><string>ListDevices</string>"
+      "<key>ProgName</key><string>obs-scrcpy-source</string>"
+      "</dict></plist>";
+
+  const uint32_t header[4] = {
+      static_cast<uint32_t>(16 + req_xml.size()),
+      1u, // version 1 (plist)
+      8u, // message type plist
+      1u  // tag
+  };
+
+  bool amds_running = false;
+  {
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (scm) {
+      SC_HANDLE svc = OpenServiceW(scm, L"Apple Mobile Device Service", SERVICE_QUERY_STATUS);
+      if (svc) {
+        SERVICE_STATUS_PROCESS ssp = {};
+        DWORD bytesNeeded = 0;
+        if (QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, (LPBYTE)&ssp, sizeof(ssp), &bytesNeeded) &&
+            (ssp.dwCurrentState == SERVICE_RUNNING || ssp.dwCurrentState == SERVICE_START_PENDING)) {
+          amds_running = true;
+        }
+        CloseServiceHandle(svc);
+      }
+      CloseServiceHandle(scm);
+    }
+  }
+
+  if (!amds_running) {
+    WSACleanup();
+    return false;
+  }
+
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  bool preflight_ok = false;
+
+  while (std::chrono::steady_clock::now() < deadline) {
+    SOCKET sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (sock != INVALID_SOCKET) {
+      DWORD ioTimeout = 800;
+      setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char *>(&ioTimeout), sizeof(ioTimeout));
+      setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char *>(&ioTimeout), sizeof(ioTimeout));
+
+      sockaddr_in addr = {};
+      addr.sin_family = AF_INET;
+      addr.sin_port = htons(27015);
+      inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+
+      if (connect(sock, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0) {
+        auto sendAll = [&](const char *buf, size_t len) -> bool {
+          size_t off = 0;
+          while (off < len) {
+            int n = send(sock, buf + off, static_cast<int>(len - off), 0);
+            if (n <= 0) return false;
+            off += static_cast<size_t>(n);
+          }
+          return true;
+        };
+        auto recvAll = [&](char *buf, size_t len) -> bool {
+          size_t off = 0;
+          while (off < len) {
+            int n = recv(sock, buf + off, static_cast<int>(len - off), 0);
+            if (n <= 0) return false;
+            off += static_cast<size_t>(n);
+          }
+          return true;
+        };
+
+        if (sendAll(reinterpret_cast<const char *>(header), sizeof(header)) &&
+            sendAll(req_xml.data(), req_xml.size())) {
+          uint32_t resp_hdr[4] = {};
+          if (recvAll(reinterpret_cast<char *>(resp_hdr), sizeof(resp_hdr)) &&
+              resp_hdr[0] >= 16 && resp_hdr[0] <= 1048576) {
+            std::string resp_xml(resp_hdr[0] - 16, '\0');
+            if (resp_xml.empty() || recvAll(&resp_xml[0], resp_xml.size())) {
+              if (UsbmuxListDevicesContainsSerial(resp_xml, target_id_utf8)) {
+                preflight_ok = true;
+              }
+            }
+          }
+        }
+      }
+      closesocket(sock);
+    }
+
+    if (preflight_ok) {
+      LogTether("WaitForAppleMobileDevicePreflight: AMDS completed USB trust preflight for " + target_id_utf8);
+      std::this_thread::sleep_for(std::chrono::milliseconds(250));
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+  }
+
+  if (!preflight_ok) {
+    LogTether("WaitForAppleMobileDevicePreflight: timed out waiting for AMDS USB preflight (" +
+              std::to_string(timeout_ms) + "ms); continuing stock PTP restore.");
+  }
+
+  WSACleanup();
+  return preflight_ok;
+}
+
 void IPhoneTetherManager::EnablePresentAppleNcmChildren(uint16_t target_pid, bool disabled_only)
 {
   ULONG len = 0;
@@ -1449,10 +1788,14 @@ bool IPhoneTetherManager::PerformModeSwitch(int target_mode, const std::wstring 
   };
 
   // Attach session-only libusb0 UpperFilter to composite parent BEFORE setting config 4,
-  // so the initial composite restart occurs cleanly in safe configuration 2 without Code 10.
+  // keeping AMDS paused across RestartDeviceNode -> SET_MODE 3 so AMDS is never aborted
+  // mid-TLS-handshake and only runs ONE clean preflight once Config 5 arrives.
+  ScopedAmdsPause startAmdsPause;
   struct usb_device *apple_dev = findAppleUsbDev();
   if (!apple_dev && target_mode == 3 && !phone_id.empty()) {
-    if (EnsureLibusbFilterAttached(phone_id)) {
+    DisablePhotoInterface();
+    startAmdsPause.Pause("PerformModeSwitch(3)");
+    if (EnsureLibusbFilterAttached(phone_id, false)) {
       apple_dev = findAppleUsbDev();
     }
   }
@@ -1541,12 +1884,13 @@ bool IPhoneTetherManager::PerformModeSwitch(int target_mode, const std::wstring 
     }
 
     // Either EnumeratorClass was just written (usbccgp started without it), active_cfg < 5, or
-    // usbccgp split MI_04/MI_05 without CDC_0D grouping. Drop cleanly to mode 2 via SET_MODE 2 so
-    // the next retry runs SET_MODE 3 from 4-config mode and triggers fresh Config 5 enumeration.
+    // usbccgp split MI_04/MI_05 without CDC_0D grouping. Drop cleanly to initial stock 4-config
+    // mode via SET_MODE 1 (mode 2 is Valeria 5-config mode!) so the next retry runs SET_MODE 3
+    // from clean 4-config mode and triggers fresh Config 5 enumeration.
     char reset_buf[4] = {0};
-    const int reset_ret = fn_usb_control_msg(handle, 0xC0, 0x52, 0, 2, reset_buf, 1, 2000);
+    const int reset_ret = fn_usb_control_msg(handle, 0xC0, 0x52, 0, 1, reset_buf, 1, 2000);
     fn_usb_close(handle);
-    LogTether("Sent SET_MODE 2 (ret=" + std::to_string(reset_ret) +
+    LogTether("Sent SET_MODE 1 (ret=" + std::to_string(reset_ret) +
               ", byte=" + std::to_string((int)reset_buf[0]) +
               ") to re-enumerate Config 5 with usbccgp CDC Union Enumerator.");
     if (reset_ret != 1 && !phone_id.empty()) {
@@ -1715,12 +2059,18 @@ bool IPhoneTetherManager::FindNcmAdapter(std::wstring &adapter_name, std::wstrin
     adapter_desc = best_desc;
     if_index = best_if_index;
     is_up = best_is_up;
-    LogTether("FindNcmAdapter found present Apple adapter: [" + WideToUtf8(adapter_name) +
-              "] (" + WideToUtf8(adapter_desc) + ") IfIndex=" + std::to_string(if_index) +
-              " is_up=" + (best_is_up ? "true" : "false"));
+    const std::string log_key = WideToUtf8(adapter_name) + "|" + WideToUtf8(adapter_desc) +
+                                "|" + std::to_string(if_index) + "|" + (best_is_up ? "1" : "0");
+    if (log_key != last_logged_ncm_key_) {
+      last_logged_ncm_key_ = log_key;
+      LogTether("FindNcmAdapter found present Apple adapter: [" + WideToUtf8(adapter_name) +
+                "] (" + WideToUtf8(adapter_desc) + ") IfIndex=" + std::to_string(if_index) +
+                " is_up=" + (best_is_up ? "true" : "false"));
+    }
     return true;
   }
 
+  last_logged_ncm_key_.clear();
   return false;
 }
 
@@ -1780,7 +2130,11 @@ bool IPhoneTetherManager::FindActiveUplink(std::wstring &uplink_name, uint32_t &
         if (IsValidPhysicalUplink(name, desc, cur->IfType)) {
           uplink_name = name;
           uplink_if_index = target_if;
-          LogTether("FindActiveUplink matched default route uplink: [" + WideToUtf8(uplink_name) + "] (" + WideToUtf8(desc) + ")");
+          const std::string ukey = "route|" + WideToUtf8(uplink_name) + "|" + std::to_string(target_if);
+          if (ukey != last_logged_uplink_key_) {
+            last_logged_uplink_key_ = ukey;
+            LogTether("FindActiveUplink matched default route uplink: [" + WideToUtf8(uplink_name) + "] (" + WideToUtf8(desc) + ")");
+          }
           return true;
         }
       }
@@ -1819,10 +2173,15 @@ bool IPhoneTetherManager::FindActiveUplink(std::wstring &uplink_name, uint32_t &
   if (best_if > 0) {
     uplink_name = best_name;
     uplink_if_index = best_if;
-    LogTether("FindActiveUplink selected best physical uplink: [" + WideToUtf8(uplink_name) + "] (" + WideToUtf8(best_desc) + ") score=" + std::to_string(best_score));
+    const std::string ukey = "best|" + WideToUtf8(uplink_name) + "|" + std::to_string(best_if);
+    if (ukey != last_logged_uplink_key_) {
+      last_logged_uplink_key_ = ukey;
+      LogTether("FindActiveUplink selected best physical uplink: [" + WideToUtf8(uplink_name) + "] (" + WideToUtf8(best_desc) + ") score=" + std::to_string(best_score));
+    }
     return true;
   }
 
+  last_logged_uplink_key_.clear();
   return false;
 }
 
@@ -2247,9 +2606,9 @@ void IPhoneTetherManager::MonitorLoop()
       }
 
       if (!has_ncm || !is_ncm_up) {
-        LogTether("Apple NCM adapter did not come up after 15s. Sending SET_MODE 2 and resetting registry to safe index 2.");
+        LogTether("Apple NCM adapter did not come up after 15s. Sending SET_MODE 1 (initial stock mode) and resetting registry to safe index 2.");
         std::string reset_err;
-        PerformModeSwitch(2, phone_id, reset_err);
+        PerformModeSwitch(1, phone_id, reset_err);
         SetRegistryConfigIndex(phone_id, kSafeIndex, 0);
         {
           std::lock_guard<std::mutex> lock(state_mutex_);
@@ -2422,37 +2781,88 @@ bool IPhoneTetherManager::StopShare(bool full_revert, std::string &error_msg)
   bool ncm_up = false;
   const bool had_ncm = FindNcmAdapter(ncm_name, ncm_desc, ncm_if, ncm_up, active_pid);
 
-  // 3. Restore stock Apple Device Parameters (OriginalConfigurationValue=2, AltConfigurationValue=0)
-  //    and remove session-only usbccgp CDC Union Enumerator values BEFORE SET_MODE 2 reconnects
-  //    so the device comes straight back into 100% stock Apple USB driver state.
-  RemoveAllRegistryConfigIndices(full_revert);
-  const bool cdc_cleared = ClearAllCdcUnionEnumerators();
-
-  // 4. Drop CDC-NCM mode via SET_MODE 2 while libusb0 is still attached
-  std::string mode_err;
-  const bool mode_reset_ok = PerformModeSwitch(2, active_phone_id, mode_err);
-  if (mode_reset_ok && had_ncm) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+  // 3. Keep ALL live & phantom MI_00 (PTP) devnodes disabled across SET_MODE 1 and
+  //    stock USB re-enumeration so Windows WPD never opens a PTP session before AMDS
+  //    completes trust validation (which otherwise triggers "Trust This Computer?" on disengage!).
+  if (!active_phone_id.empty()) {
+    DisablePhotoInterface();
   }
 
-  // 5. Completely detach libusb0 UpperFilters (parent + any child MI_* interfaces) and verify AppleLowerFilter
+  // 4. Restore stock Apple Device Parameters (OriginalConfigurationValue=2, AltConfigurationValue=0),
+  //    remove session-only usbccgp CDC Union Enumerator values, and remove libusb0 from UpperFilters
+  //    BEFORE sending SET_MODE 1. Because libusb0.sys remains loaded in the currently running stack
+  //    until USB bus disconnect, SET_MODE 1 (initial stock 4-config mode — NOT mode 2 Valeria!)
+  //    triggers a clean hardware USB reconnect straight into 100% stock Apple mode with ZERO libusb0,
+  //    ZERO extra Config 5 children (MI_02..MI_05), and WITHOUT stopping Apple Mobile Device Service!
+  RemoveAllRegistryConfigIndices(full_revert);
+  const bool cdc_cleared = ClearAllCdcUnionEnumerators();
   const bool filters_changed = DetachAllLibusbFilters();
   filter_attached_ = false;
 
-  // 6. Re-enable Apple Photo / PTP interface (MI_00) so Windows Photos & File Explorer work normally
-  EnablePhotoInterface();
+  // 5. Send SET_MODE 1 (initial stock 4-config mode) while AMDS stays running!
+  std::string mode_err;
+  const bool mode_reset_ok = PerformModeSwitch(1, active_phone_id, mode_err);
 
-  // 7. Reload pure stock Apple USB stack on connected iPhone/iPad and verify health
-  if (!active_phone_id.empty()) {
-    if (filters_changed || cdc_cleared || had_ncm) {
-      RestartDeviceNode(active_phone_id);
-      std::this_thread::sleep_for(std::chrono::milliseconds(500));
-      EnablePhotoInterface();
+  bool stock_reconnected_cleanly = false;
+  if (!active_phone_id.empty() && mode_reset_ok) {
+    // Poll up to 2.5s for the SET_MODE 1 hardware USB disconnect/reconnect to drop libusb0 & Config 5
+    bool saw_detach = false;
+    for (int i = 0; i < 15; ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(200));
+      const bool libusb_still_bound = IsAppleDeviceVisibleInLibusb(active_pid);
+      if (!libusb_still_bound) {
+        saw_detach = true;
+      }
+      DEVNODE dn = 0;
+      ULONG st = 0, prob = 0;
+      const bool parent_up =
+          (CM_Locate_DevNodeW(&dn, (DEVINSTID_W)active_phone_id.c_str(), CM_LOCATE_DEVNODE_NORMAL) == CR_SUCCESS) &&
+          (CM_Get_DevNode_Status(&st, &prob, dn, 0) == CR_SUCCESS) &&
+          (st & DN_STARTED) && !(st & DN_HAS_PROBLEM);
+      if (saw_detach && parent_up && !HasPresentAppleExtraConfigChildren(active_pid)) {
+        stock_reconnected_cleanly = true;
+        LogTether("SET_MODE 1 hardware reconnect completed cleanly into stock 4-config Apple mode (libusb0 unloaded, AMDS uninterrupted).");
+        break;
+      }
     }
-    EnsureDeviceHealthy(active_phone_id);
   }
 
-  // 8. Stop dormant libusb0 kernel service now that all UpperFilters are detached
+  // 5b. Fallback: if SET_MODE 1 didn't trigger a hardware USB reconnect (e.g. already in mode 1
+  //     or libusb0 wasn't active), force a composite restart so libusb0.sys unloads completely.
+  bool did_fallback_restart = false;
+  if (!active_phone_id.empty() && !stock_reconnected_cleanly) {
+    const bool still_bound = IsAppleDeviceVisibleInLibusb(active_pid);
+    const bool still_extra = HasPresentAppleExtraConfigChildren(active_pid);
+    if (still_bound || still_extra || filters_changed || cdc_cleared || had_ncm) {
+      RemoveAllRegistryConfigIndices(full_revert);
+      LogTether("Fallback stock reload (still_bound=" + std::to_string(still_bound) +
+                ", still_extra=" + std::to_string(still_extra) +
+                "); restarting composite devnode...");
+      RestartDeviceNode(active_phone_id, true);
+      did_fallback_restart = true;
+    }
+  }
+
+  // 6. Wait for AMDS to finish USB trust preflight (TrustedHostAttached=true) BEFORE
+  //    re-enabling MI_00 (PTP) so Windows Photos & File Explorer work normally without
+  //    triggering a repeated "Trust This Computer?" dialog!
+  if (!active_phone_id.empty()) {
+    if (stock_reconnected_cleanly || did_fallback_restart) {
+      if (!WaitForAppleMobileDevicePreflight(active_phone_id, 4000) && did_fallback_restart) {
+        // If AMDS started slightly after MI_01 arrived during fallback restart, nudge only MI_01
+        // (keeping MI_00 disabled) so running AMDS receives DBT_DEVICEARRIVAL and preflights cleanly.
+        RestartPresentAppleUsbmuxChild(active_pid);
+        WaitForAppleMobileDevicePreflight(active_phone_id, 3000);
+      }
+    }
+    EnablePhotoInterface();
+    EnsureDeviceHealthy(active_phone_id);
+  } else {
+    // Device unplugged while tethering was active: clear CONFIGFLAG_DISABLED on phantom MI_00 nodes
+    EnablePhotoInterface();
+  }
+
+  // 7. Stop dormant libusb0 kernel service now that all UpperFilters are detached
   {
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
     if (scm) {

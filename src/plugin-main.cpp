@@ -126,7 +126,7 @@ bool obs_module_load(void)
 
   obs_register_source(&airplay_source_info);
   blog(LOG_INFO,
-       "[obs-scrcpy-source] v1.0.1 loaded (scrcpy source + AirPlay source, D3D11 zero-copy enabled)");
+       "[obs-scrcpy-source] v1.0.2 loaded (scrcpy source + AirPlay source, D3D11 zero-copy enabled)");
   return true;
 }
 

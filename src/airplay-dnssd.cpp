@@ -235,7 +235,7 @@ build_airplay_txt_entries(const std::string &colon_device_id,
   return {
       {"srcvers", "845.5.1"},
       {"deviceid", colon_device_id},
-      {"features", "0x5A7FFEE6,0x0"},
+      {"features", "0x5A7FFEE6,0x400"},
       {"model", "AppleTV14,1"},
       {"flags", "0x4"},
       {"pw", password_required ? "true" : "false"},
@@ -263,7 +263,7 @@ build_raop_txt_entries(bool password_required)
       {"sm", "false"},
       {"ek", "1"},
       {"sf", password_required ? "0x84" : "0x4"},
-      {"ft", "0x5A7FFEE6,0x0"},
+      {"ft", "0x5A7FFEE6,0x400"},
       {"am", "AppleTV14,1"},
   };
 }

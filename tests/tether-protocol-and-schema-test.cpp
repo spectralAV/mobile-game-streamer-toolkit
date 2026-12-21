@@ -100,6 +100,36 @@ int main() {
     return 1;
   }
 
+  // 1e. usbmuxd ListDevices XML parsing for AMDS preflight readiness (prevents WPD/PTP trust prompt race)
+  const std::string usbmux_xml =
+      "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+      "<plist version=\"1.0\"><dict><key>DeviceList</key><array>"
+      "<dict><key>DeviceID</key><integer>2</integer><key>MessageType</key><string>Attached</string>"
+      "<key>Properties</key><dict><key>ConnectionType</key><string>Network</string>"
+      "<key>SerialNumber</key><string>00008103-0011223344556677</string></dict></dict>"
+      "<dict><key>DeviceID</key><integer>1</integer><key>MessageType</key><string>Attached</string>"
+      "<key>Properties</key><dict><key>ConnectionType</key><string>USB</string>"
+      "<key>DeviceID</key><integer>1</integer><key>ProductID</key><integer>4776</integer>"
+      "<key>SerialNumber</key><string>00008110-001415583A68401E</string></dict></dict>"
+      "</array></dict></plist>";
+  if (!require(UsbmuxListDevicesContainsSerial(
+                   usbmux_xml, "USB\\VID_05AC&PID_12A8\\00008110001415583A68401E"),
+               "hyphen-normalized USB serial must match usbmuxd ListDevices") ||
+      !require(UsbmuxListDevicesContainsSerial(usbmux_xml, ""),
+               "empty target must match any USB-attached usbmuxd device") ||
+      !require(!UsbmuxListDevicesContainsSerial(
+                   usbmux_xml, "USB\\VID_05AC&PID_12AB\\000081030011223344556677"),
+               "Network-only Wi-Fi device must not satisfy USB preflight check") ||
+      !require(!UsbmuxListDevicesContainsSerial(
+                   usbmux_xml, "USB\\VID_05AC&PID_12A8\\DEADBEEFDEADBEEFDEADBEEF"),
+               "unmatched serial must return false") ||
+      !require(!UsbmuxListDevicesContainsSerial(
+                   "<plist><dict><key>DeviceList</key><array/></dict></plist>",
+                   "USB\\VID_05AC&PID_12A8\\00008110001415583A68401E"),
+               "empty DeviceList must return false")) {
+    return 1;
+  }
+
   // 2. JSON string escaping & unescaping roundtrip (USB paths with backslashes)
   const std::string raw_path =
       "USB\\VID_05AC&PID_12A8\\00008110-\"quoted\"\tline1\nline2";
