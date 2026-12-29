@@ -142,6 +142,43 @@ int main() {
     return 1;
   }
 
+  // 1e. Reverse tethering uplink selection (wired USB-NCM / PCIe Ethernet / Wi-Fi vs Apple / VPN)
+  if (!require(IsValidReverseTetherUplink(
+                   L"Ethernet", L"UsbNcm Host Device",
+                   L"USB\\VID_18D1&PID_4EEC&MI_01\\7&298a34c9&2&0001",
+                   6 /* IF_TYPE_ETHERNET_CSMACD */, 14, 67),
+               "non-Apple USB-NCM wired uplink (e.g. USB-C dongle / Android NCM) must be accepted") ||
+      !require(IsValidReverseTetherUplink(
+                   L"Ethernet", L"Realtek PCIe GbE Family Controller",
+                   L"PCI\\VEN_10EC&DEV_8168\\0000", 6, 12, 67),
+               "standard PCIe wired Ethernet uplink must be accepted") ||
+      !require(IsValidReverseTetherUplink(
+                   L"Wi-Fi", L"RZ616 Wi-Fi 6E 160MHz",
+                   L"PCI\\VEN_14C3&DEV_0616\\0000", 71 /* IF_TYPE_IEEE80211 */,
+                   10, 67),
+               "Wi-Fi uplink must be accepted") ||
+      !require(!IsValidReverseTetherUplink(
+                   L"Ethernet 4", L"UsbNcm Host Device #3",
+                   L"USB\\VID_05AC&PID_12A8&REV_1404&CDC_0D&MI_04\\7&1fca324d&3&0004",
+                   6, 67, 67),
+               "target Apple iPhone NCM adapter must be rejected as uplink") ||
+      !require(!IsValidReverseTetherUplink(
+                   L"Ethernet 5", L"UsbNcm Host Device #4",
+                   L"USB\\VID_05AC&PID_12AB&REV_1404&CDC_0D&MI_04\\7&1fca324d&3&0004",
+                   6, 68, 67),
+               "any secondary Apple mobile USB Ethernet adapter must be rejected as uplink") ||
+      !require(!IsValidReverseTetherUplink(
+                   L"Tailscale", L"Tailscale Tunnel",
+                   L"SWD\\Wintun\\{37217669-42DA-4657-A55B-0D995D328250}",
+                   6, 13, 67),
+               "VPN tunnel adapter must be rejected as uplink") ||
+      !require(!IsValidReverseTetherUplink(
+                   L"vEthernet (Default Switch)", L"Hyper-V Virtual Ethernet Adapter",
+                   L"", 6, 27, 67),
+               "Hyper-V virtual switch must be rejected as uplink")) {
+    return 1;
+  }
+
   // 3. AppleUsbDeviceInfo display label formatting
   AppleUsbDeviceInfo dev;
   dev.instance_id = "USB\\VID_05AC&PID_12A8\\00008110-001A2B3C4D5E6F7A";

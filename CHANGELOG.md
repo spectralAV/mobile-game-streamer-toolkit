@@ -4,6 +4,17 @@ All notable changes to **Mobile Game Streamer Toolkit (`obs-scrcpy-source`)** ar
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.3] - 2026-12-29
+
+### Fixed
+- **USB Reverse Tethering on Wired Ethernet / USB-C NCM Uplinks (Wi-Fi Off)**:
+  - Fixed `IsValidReverseTetherUplink()` in `src/iphone-tether.cpp` so non-Apple wired uplinks using Microsoft's inbox `UsbNcm Host Device` driver (such as USB-C Ethernet dongles, Thunderbolt docks, and Android USB-NCM tethering) are no longer rejected by description substring; Apple mobile adapters (`VID_05AC`) and the target iPhone NCM `IfIndex` are excluded directly by PnP ID and `IfIndex`.
+  - Added `GAA_FLAG_INCLUDE_GATEWAYS` to `QueryAdaptersAddressesSafe()` and required a default gateway or non-APIPA IPv4 address in the `FindActiveUplink()` fallback so a disconnected/link-local Wi-Fi interface never shadows a live wired uplink.
+  - Updated `ConfigureIcs()` to match uplink and iPhone adapters by **exact Windows adapter GUID** (`NETCON_PROPERTIES::guidId`) first (preventing name/driver collisions between `Ethernet` and `Ethernet 4` when both use `UsbNcm Host Device`) and to validate/log `EnableSharing()` `HRESULT`s.
+  - Added automatic live uplink failover in `MonitorLoop()` so switching the PC between Wi-Fi and wired Ethernet while reverse tethering is active automatically reconfigures Windows ICS without toggling the checkbox.
+  - Updated `src/airplay-dnssd.cpp` to tag `[Apple USB]` adapters strictly by Apple `VID_05AC` PnP ID (or `192.168.137.1`) instead of tagging generic non-Apple `UsbNcm` uplinks.
+  - Added unit tests for `IsValidReverseTetherUplink()` in `tests/tether-protocol-and-schema-test.cpp`.
+
 ## [1.0.2] - 2026-12-21
 
 ### Fixed

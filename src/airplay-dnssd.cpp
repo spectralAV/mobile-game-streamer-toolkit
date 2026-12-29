@@ -67,6 +67,37 @@ bool contains_ci(const std::string &haystack, const std::string &needle)
          std::string::npos;
 }
 
+bool is_apple_usb_adapter_guid(const char *adapter_guid)
+{
+  if (!adapter_guid || !adapter_guid[0]) {
+    return false;
+  }
+  std::wstring guid_wide;
+  for (const char *p = adapter_guid; *p; ++p) {
+    guid_wide.push_back(static_cast<wchar_t>(*p));
+  }
+  const std::wstring reg_path =
+      L"SYSTEM\\CurrentControlSet\\Control\\Network\\{4D36E972-E325-11CE-BFC1-08002BE10318}\\" +
+      guid_wide + L"\\Connection";
+  HKEY hKey = nullptr;
+  if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, reg_path.c_str(), 0, KEY_READ, &hKey) !=
+      ERROR_SUCCESS) {
+    return false;
+  }
+  wchar_t pnp_id[512] = {};
+  DWORD cb = sizeof(pnp_id);
+  DWORD type = 0;
+  bool is_apple = false;
+  if (RegQueryValueExW(hKey, L"PnPInstanceId", nullptr, &type,
+                       reinterpret_cast<LPBYTE>(pnp_id), &cb) == ERROR_SUCCESS &&
+      pnp_id[0]) {
+    const std::string pnp_utf8 = wide_to_utf8(pnp_id);
+    is_apple = contains_ci(pnp_utf8, "vid_05ac");
+  }
+  RegCloseKey(hKey);
+  return is_apple;
+}
+
 uint64_t fnv1a_64(const std::string &input)
 {
   uint64_t hash = 14695981039346656037ull;
@@ -144,7 +175,7 @@ std::vector<AirPlayNetworkInterface> enumerate_airplay_network_interfaces()
     iface.ipv4 = ipv4;
     iface.if_index = cur->IfIndex;
     iface.is_apple_usb = contains_ci(iface.description, "apple") ||
-                         contains_ci(iface.description, "usbncm") ||
+                         is_apple_usb_adapter_guid(cur->AdapterName) ||
                          iface.ipv4 == "192.168.137.1";
     result.push_back(std::move(iface));
   }

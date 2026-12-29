@@ -303,6 +303,7 @@ if(BUILD_TESTING)
     PRIVATE
       "${AVCODEC_LIB}"
       "${AVUTIL_LIB}"
+      advapi32
       iphlpapi
       Ws2_32
   )

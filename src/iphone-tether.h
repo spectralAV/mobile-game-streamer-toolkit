@@ -45,6 +45,11 @@ uint32_t SelectAppleNcmConfigIndex(
 std::wstring BuildDriverSoftwareClassKeyPath(const std::wstring &driver_value);
 int ComputeAppleNcmAdapterScore(bool matches_pid, bool is_up, bool is_usbncm,
                                 bool is_mi_04, int suffix_num);
+bool IsValidReverseTetherUplink(const std::wstring &friendly_name,
+                                const std::wstring &description,
+                                const std::wstring &pnp_instance_id,
+                                uint32_t if_type, uint32_t if_index,
+                                uint32_t exclude_if_index);
 bool UsbmuxListDevicesContainsSerial(const std::string &plist_xml,
                                      const std::string &usb_instance_id);
 std::string EscapeJsonString(const std::string &raw);
@@ -120,9 +125,9 @@ private:
   bool WaitForAppleMobileDevicePreflight(const std::wstring &phone_id, int timeout_ms);
   void EnablePresentAppleNcmChildren(uint16_t target_pid, bool disabled_only = false);
   bool PerformModeSwitch(int target_mode, const std::wstring &phone_id, std::string &error_msg);
-  bool FindNcmAdapter(std::wstring &adapter_name, std::wstring &adapter_desc, uint32_t &if_index, bool &is_up, uint16_t expected_pid = 0);
-  bool FindActiveUplink(std::wstring &uplink_name, uint32_t &uplink_if_index);
-  bool ConfigureIcs(const std::wstring &uplink_name, const std::wstring &ncm_name, std::string &error_msg);
+  bool FindNcmAdapter(std::wstring &adapter_name, std::wstring &adapter_desc, std::string &adapter_guid, uint32_t &if_index, bool &is_up, uint16_t expected_pid = 0);
+  bool FindActiveUplink(std::wstring &uplink_name, std::string &uplink_guid, uint32_t &uplink_if_index, uint32_t exclude_if_index = 0);
+  bool ConfigureIcs(const std::wstring &uplink_name, const std::string &uplink_guid, const std::wstring &ncm_name, const std::string &ncm_guid, std::string &error_msg);
   bool DisableAllIcs(std::string &error_msg);
   bool QueryLease(uint32_t if_index, std::string &leased_ip);
   void QueryLinkStats(uint32_t if_index, uint64_t &rx_bytes, uint64_t &tx_bytes);
@@ -142,6 +147,8 @@ private:
   std::wstring current_adapter_name_;
   std::wstring current_uplink_name_;
   uint32_t current_adapter_if_index_ = 0;
+  uint32_t configured_uplink_if_index_ = 0;
+  uint32_t configured_ncm_if_index_ = 0;
   std::string current_leased_ip_;
   std::string last_error_;
   std::string last_logged_ncm_key_;

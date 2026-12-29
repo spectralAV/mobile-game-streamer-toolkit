@@ -1918,12 +1918,13 @@ bool IPhoneTetherManager::PerformModeSwitch(int target_mode, const std::wstring 
 static bool QueryAdaptersAddressesSafe(std::vector<BYTE> &buffer)
 {
   ULONG outLen = 0;
-  GetAdaptersAddresses(AF_INET, GAA_FLAG_INCLUDE_ALL_INTERFACES, nullptr, nullptr, &outLen);
+  const ULONG flags = GAA_FLAG_INCLUDE_ALL_INTERFACES | GAA_FLAG_INCLUDE_GATEWAYS;
+  GetAdaptersAddresses(AF_INET, flags, nullptr, nullptr, &outLen);
   if (outLen == 0) outLen = 65536;
   buffer.resize(outLen);
   DWORD ret = ERROR_BUFFER_OVERFLOW;
   for (int attempt = 0; attempt < 3; ++attempt) {
-    ret = GetAdaptersAddresses(AF_INET, GAA_FLAG_INCLUDE_ALL_INTERFACES, nullptr,
+    ret = GetAdaptersAddresses(AF_INET, flags, nullptr,
                                (PIP_ADAPTER_ADDRESSES)buffer.data(), &outLen);
     if (ret == ERROR_BUFFER_OVERFLOW) {
       buffer.resize(outLen);
@@ -1932,6 +1933,67 @@ static bool QueryAdaptersAddressesSafe(std::vector<BYTE> &buffer)
     break;
   }
   return ret == NO_ERROR;
+}
+
+static std::wstring ReadAdapterPnPInstanceId(const char *adapterGuidName)
+{
+  if (!adapterGuidName || !*adapterGuidName) {
+    return {};
+  }
+  std::wstring guidStr;
+  for (const char *p = adapterGuidName; *p; ++p) {
+    guidStr.push_back(static_cast<wchar_t>(*p));
+  }
+  std::wstring regPath =
+      L"SYSTEM\\CurrentControlSet\\Control\\Network\\{4D36E972-E325-11CE-BFC1-08002BE10318}\\" +
+      guidStr + L"\\Connection";
+  HKEY hKey = nullptr;
+  if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, regPath.c_str(), 0, KEY_READ, &hKey) != ERROR_SUCCESS) {
+    return {};
+  }
+  wchar_t pnpId[512] = {0};
+  DWORD cbData = sizeof(pnpId);
+  DWORD dwType = 0;
+  std::wstring result;
+  if (RegQueryValueExW(hKey, L"PnPInstanceId", nullptr, &dwType, (LPBYTE)pnpId, &cbData) == ERROR_SUCCESS &&
+      pnpId[0]) {
+    result = pnpId;
+  }
+  RegCloseKey(hKey);
+  return result;
+}
+
+static bool ParseAdapterGuidString(const std::string &guid_utf8, GUID &out_guid)
+{
+  out_guid = {};
+  if (guid_utf8.empty()) {
+    return false;
+  }
+  const std::wstring wide = Utf8ToWide(guid_utf8);
+  return SUCCEEDED(CLSIDFromString(wide.c_str(), &out_guid));
+}
+
+static bool AdapterHasRoutableIpv4(const IP_ADAPTER_ADDRESSES *adapter)
+{
+  if (!adapter) {
+    return false;
+  }
+  for (const IP_ADAPTER_UNICAST_ADDRESS *ua = adapter->FirstUnicastAddress; ua; ua = ua->Next) {
+    if (!ua->Address.lpSockaddr || ua->Address.lpSockaddr->sa_family != AF_INET) {
+      continue;
+    }
+    const auto *sin = reinterpret_cast<const sockaddr_in *>(ua->Address.lpSockaddr);
+    const uint32_t ip = ntohl(sin->sin_addr.s_addr);
+    if (ip == 0) {
+      continue;
+    }
+    // Exclude loopback (127.0.0.0/8) and APIPA link-local (169.254.0.0/16)
+    if ((ip & 0xFF000000u) == 0x7F000000u || (ip & 0xFFFF0000u) == 0xA9FE0000u) {
+      continue;
+    }
+    return true;
+  }
+  return false;
 }
 
 static bool IsPresentAppleAdapter(const char *adapterGuidName, const std::wstring &desc, uint16_t expected_pid, bool &matches_pid_out, bool &is_usbncm_out, bool &is_mi_04_out)
@@ -1947,50 +2009,32 @@ static bool IsPresentAppleAdapter(const char *adapterGuidName, const std::wstrin
     is_usbncm_out = true;
   }
 
-  if (adapterGuidName && *adapterGuidName) {
-    std::wstring guidStr;
-    const char *p = adapterGuidName;
-    while (*p) {
-      guidStr.push_back((wchar_t)*p++);
+  const std::wstring pnpStr = ReadAdapterPnPInstanceId(adapterGuidName);
+  if (!pnpStr.empty()) {
+    if (!IsAppleMobileChildId(pnpStr)) {
+      return false;
     }
 
-    std::wstring regPath = L"SYSTEM\\CurrentControlSet\\Control\\Network\\{4D36E972-E325-11CE-BFC1-08002BE10318}\\" +
-                           guidStr + L"\\Connection";
-    HKEY hKey = nullptr;
-    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, regPath.c_str(), 0, KEY_READ, &hKey) == ERROR_SUCCESS) {
-      wchar_t pnpId[512] = {0};
-      DWORD cbData = sizeof(pnpId);
-      DWORD dwType = 0;
-      if (RegQueryValueExW(hKey, L"PnPInstanceId", nullptr, &dwType, (LPBYTE)pnpId, &cbData) == ERROR_SUCCESS && pnpId[0]) {
-        RegCloseKey(hKey);
-        std::wstring pnpStr = pnpId;
-        if (!IsAppleMobileChildId(pnpStr)) {
-          return false;
-        }
-
-        // Verify the underlying USB NCM interface is physically present right now (filters out unplugged ghost adapters!)
-        DEVNODE dn = 0;
-        if (CM_Locate_DevNodeW(&dn, pnpId, CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS) {
-          return false;
-        }
-        ULONG st = 0, prob = 0;
-        if (CM_Get_DevNode_Status(&st, &prob, dn, 0) != CR_SUCCESS) {
-          return false;
-        }
-
-        if (CaseInsensitiveContains(pnpStr, L"MI_04")) {
-          is_mi_04_out = true;
-          is_usbncm_out = true;
-        }
-
-        uint16_t adapter_pid = 0;
-        if (ExtractUsbPid(pnpStr, adapter_pid) && expected_pid != 0 && adapter_pid == expected_pid) {
-          matches_pid_out = true;
-        }
-        return true;
-      }
-      RegCloseKey(hKey);
+    // Verify the underlying USB NCM interface is physically present right now (filters out unplugged ghost adapters!)
+    DEVNODE dn = 0;
+    if (CM_Locate_DevNodeW(&dn, (DEVINSTID_W)pnpStr.c_str(), CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS) {
+      return false;
     }
+    ULONG st = 0, prob = 0;
+    if (CM_Get_DevNode_Status(&st, &prob, dn, 0) != CR_SUCCESS) {
+      return false;
+    }
+
+    if (CaseInsensitiveContains(pnpStr, L"MI_04")) {
+      is_mi_04_out = true;
+      is_usbncm_out = true;
+    }
+
+    uint16_t adapter_pid = 0;
+    if (ExtractUsbPid(pnpStr, adapter_pid) && expected_pid != 0 && adapter_pid == expected_pid) {
+      matches_pid_out = true;
+    }
+    return true;
   }
 
   if (descLower.find(L"apple") != std::wstring::npos) {
@@ -2000,9 +2044,10 @@ static bool IsPresentAppleAdapter(const char *adapterGuidName, const std::wstrin
   return false;
 }
 
-bool IPhoneTetherManager::FindNcmAdapter(std::wstring &adapter_name, std::wstring &adapter_desc, uint32_t &if_index, bool &is_up, uint16_t expected_pid)
+bool IPhoneTetherManager::FindNcmAdapter(std::wstring &adapter_name, std::wstring &adapter_desc, std::string &adapter_guid, uint32_t &if_index, bool &is_up, uint16_t expected_pid)
 {
   is_up = false;
+  adapter_guid.clear();
   std::vector<BYTE> buffer;
   if (!QueryAdaptersAddressesSafe(buffer)) {
     return false;
@@ -2013,6 +2058,7 @@ bool IPhoneTetherManager::FindNcmAdapter(std::wstring &adapter_name, std::wstrin
   uint32_t best_if_index = 0;
   std::wstring best_name;
   std::wstring best_desc;
+  std::string best_guid;
   bool best_is_up = false;
   int best_score = -1;
 
@@ -2050,6 +2096,7 @@ bool IPhoneTetherManager::FindNcmAdapter(std::wstring &adapter_name, std::wstrin
       best_if_index = cur->IfIndex;
       best_name = name;
       best_desc = desc;
+      best_guid = cur->AdapterName ? cur->AdapterName : "";
       best_is_up = up;
     }
   }
@@ -2057,6 +2104,7 @@ bool IPhoneTetherManager::FindNcmAdapter(std::wstring &adapter_name, std::wstrin
   if (best_if_index > 0) {
     adapter_name = best_name;
     adapter_desc = best_desc;
+    adapter_guid = best_guid;
     if_index = best_if_index;
     is_up = best_is_up;
     const std::string log_key = WideToUtf8(adapter_name) + "|" + WideToUtf8(adapter_desc) +
@@ -2074,20 +2122,33 @@ bool IPhoneTetherManager::FindNcmAdapter(std::wstring &adapter_name, std::wstrin
   return false;
 }
 
-static bool IsValidPhysicalUplink(const std::wstring &friendly_name, const std::wstring &desc, DWORD if_type)
+bool IsValidReverseTetherUplink(const std::wstring &friendly_name,
+                                const std::wstring &description,
+                                const std::wstring &pnp_instance_id,
+                                uint32_t if_type, uint32_t if_index,
+                                uint32_t exclude_if_index)
 {
+  if (exclude_if_index != 0 && if_index == exclude_if_index) {
+    return false;
+  }
   if (if_type != IF_TYPE_ETHERNET_CSMACD && if_type != IF_TYPE_IEEE80211) {
+    return false;
+  }
+  // Exclude any Apple mobile USB Ethernet / CDC-NCM interface (VID_05AC) by PnP ID
+  // so non-Apple USB-C Ethernet dongles, docks, and Android USB-NCM uplinks that also
+  // use Microsoft's generic "UsbNcm Host Device" driver remain valid wired uplinks!
+  if (!pnp_instance_id.empty() && IsAppleMobileChildId(pnp_instance_id)) {
     return false;
   }
 
   std::wstring fLower = friendly_name;
   for (auto &c : fLower) c = towlower(c);
-  std::wstring dLower = desc;
+  std::wstring dLower = description;
   for (auto &c : dLower) c = towlower(c);
 
   const std::wstring blacklist[] = {
-      L"apple", L"usbncm", L"cdc ncm", L"tailscale", L"zerotier",
-      L"wireguard", L"openvpn", L"tap-", L"cisco", L"anyconnect",
+      L"apple", L"tailscale", L"zerotier",
+      L"wireguard", L"openvpn", L"tap-", L"wintun", L"cisco", L"anyconnect",
       L"nordvpn", L"proton", L"warp", L"virtual", L"hyper-v",
       L"vmware", L"virtualbox", L"bluetooth", L"wi-fi direct",
       L"wan miniport", L"loopback", L"kernel debug", L"npcap",
@@ -2103,9 +2164,10 @@ static bool IsValidPhysicalUplink(const std::wstring &friendly_name, const std::
   return true;
 }
 
-bool IPhoneTetherManager::FindActiveUplink(std::wstring &uplink_name, uint32_t &uplink_if_index)
+bool IPhoneTetherManager::FindActiveUplink(std::wstring &uplink_name, std::string &uplink_guid, uint32_t &uplink_if_index, uint32_t exclude_if_index)
 {
-  // 1. Try GetBestRoute to 8.8.8.8 to find current primary uplink
+  uplink_guid.clear();
+  // 1. Try GetBestRoute to 8.8.8.8 to find current primary internet uplink
   uint32_t target_if = 0;
   MIB_IPFORWARDROW route = {};
   in_addr destAddr = {};
@@ -2121,19 +2183,22 @@ bool IPhoneTetherManager::FindActiveUplink(std::wstring &uplink_name, uint32_t &
 
   PIP_ADAPTER_ADDRESSES pAddresses = (PIP_ADAPTER_ADDRESSES)buffer.data();
 
-  // 1. If best route points to a valid physical uplink, use it
+  // 1. If best route points to a valid non-Apple physical/USB wired or Wi-Fi uplink, use it
   if (target_if > 0) {
     for (PIP_ADAPTER_ADDRESSES cur = pAddresses; cur; cur = cur->Next) {
       if (cur->IfIndex == target_if && cur->OperStatus == IfOperStatusUp) {
         std::wstring name = cur->FriendlyName ? cur->FriendlyName : L"";
         std::wstring desc = cur->Description ? cur->Description : L"";
-        if (IsValidPhysicalUplink(name, desc, cur->IfType)) {
+        std::wstring pnp = ReadAdapterPnPInstanceId(cur->AdapterName);
+        if (IsValidReverseTetherUplink(name, desc, pnp, cur->IfType, cur->IfIndex, exclude_if_index)) {
           uplink_name = name;
+          uplink_guid = cur->AdapterName ? cur->AdapterName : "";
           uplink_if_index = target_if;
           const std::string ukey = "route|" + WideToUtf8(uplink_name) + "|" + std::to_string(target_if);
           if (ukey != last_logged_uplink_key_) {
             last_logged_uplink_key_ = ukey;
-            LogTether("FindActiveUplink matched default route uplink: [" + WideToUtf8(uplink_name) + "] (" + WideToUtf8(desc) + ")");
+            LogTether("FindActiveUplink matched default route uplink: [" + WideToUtf8(uplink_name) +
+                      "] (" + WideToUtf8(desc) + ") IfIndex=" + std::to_string(target_if));
           }
           return true;
         }
@@ -2141,19 +2206,29 @@ bool IPhoneTetherManager::FindActiveUplink(std::wstring &uplink_name, uint32_t &
     }
   }
 
-  // 2. Fallback: Search all UP physical adapters, prioritizing one with a gateway
+  // 2. Fallback: Search all UP physical/USB wired & Wi-Fi adapters, prioritizing gateway + routable IPv4
   uint32_t best_if = 0;
   std::wstring best_name, best_desc;
+  std::string best_guid;
   int best_score = -1;
 
   for (PIP_ADAPTER_ADDRESSES cur = pAddresses; cur; cur = cur->Next) {
     if (cur->OperStatus == IfOperStatusUp) {
       std::wstring name = cur->FriendlyName ? cur->FriendlyName : L"";
       std::wstring desc = cur->Description ? cur->Description : L"";
-      if (IsValidPhysicalUplink(name, desc, cur->IfType)) {
+      std::wstring pnp = ReadAdapterPnPInstanceId(cur->AdapterName);
+      if (IsValidReverseTetherUplink(name, desc, pnp, cur->IfType, cur->IfIndex, exclude_if_index)) {
+        const bool has_gw = (cur->FirstGatewayAddress != nullptr);
+        const bool has_routable_ip = AdapterHasRoutableIpv4(cur);
+        if (!has_gw && !has_routable_ip) {
+          continue;
+        }
         int score = 0;
-        if (cur->FirstGatewayAddress != nullptr) {
+        if (has_gw) {
           score += 100;
+        }
+        if (has_routable_ip) {
+          score += 50;
         }
         if (cur->IfType == IF_TYPE_ETHERNET_CSMACD) {
           score += 10;
@@ -2165,6 +2240,7 @@ bool IPhoneTetherManager::FindActiveUplink(std::wstring &uplink_name, uint32_t &
           best_if = cur->IfIndex;
           best_name = name;
           best_desc = desc;
+          best_guid = cur->AdapterName ? cur->AdapterName : "";
         }
       }
     }
@@ -2172,11 +2248,14 @@ bool IPhoneTetherManager::FindActiveUplink(std::wstring &uplink_name, uint32_t &
 
   if (best_if > 0) {
     uplink_name = best_name;
+    uplink_guid = best_guid;
     uplink_if_index = best_if;
     const std::string ukey = "best|" + WideToUtf8(uplink_name) + "|" + std::to_string(best_if);
     if (ukey != last_logged_uplink_key_) {
       last_logged_uplink_key_ = ukey;
-      LogTether("FindActiveUplink selected best physical uplink: [" + WideToUtf8(uplink_name) + "] (" + WideToUtf8(best_desc) + ") score=" + std::to_string(best_score));
+      LogTether("FindActiveUplink selected best physical uplink: [" + WideToUtf8(uplink_name) +
+                "] (" + WideToUtf8(best_desc) + ") IfIndex=" + std::to_string(best_if) +
+                " score=" + std::to_string(best_score));
     }
     return true;
   }
@@ -2195,8 +2274,13 @@ static CLSID GetHNetShareClsid()
   return clsid;
 }
 
-bool IPhoneTetherManager::ConfigureIcs(const std::wstring &uplink_name, const std::wstring &ncm_name, std::string &error_msg)
+bool IPhoneTetherManager::ConfigureIcs(const std::wstring &uplink_name, const std::string &uplink_guid, const std::wstring &ncm_name, const std::string &ncm_guid, std::string &error_msg)
 {
+  GUID desired_uplink_guid = {};
+  GUID desired_ncm_guid = {};
+  const bool has_uplink_guid = ParseAdapterGuidString(uplink_guid, desired_uplink_guid);
+  const bool has_ncm_guid = ParseAdapterGuidString(ncm_guid, desired_ncm_guid);
+
   HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
   bool co_inited = SUCCEEDED(hr);
 
@@ -2265,48 +2349,63 @@ bool IPhoneTetherManager::ConfigureIcs(const std::wstring &uplink_name, const st
 
     LogTether("ConfigureIcs attempt " + std::to_string(attempt + 1) + " scanning " +
               std::to_string(activeList.size()) + " ICS connections. Target uplink=[" +
-              WideToUtf8(uplink_name) + "], target ncm=[" + WideToUtf8(ncm_name) + "]");
+              WideToUtf8(uplink_name) + "] (" + uplink_guid + "), target ncm=[" +
+              WideToUtf8(ncm_name) + "] (" + ncm_guid + ")");
     for (auto &item : activeList) {
       std::wstring cName = item.second->pszwName ? item.second->pszwName : L"";
       std::wstring dName = item.second->pszwDeviceName ? item.second->pszwDeviceName : L"";
       LogTether("  ICS conn: [" + WideToUtf8(cName) + "] Device: [" + WideToUtf8(dName) + "]");
     }
 
-    // Pass 1: Exact Name Match
+    // Pass 1: Exact Adapter GUID Match (100% unambiguous even when both uplink and iPhone use UsbNcm)
     for (auto &item : activeList) {
       std::wstring cName = item.second->pszwName ? item.second->pszwName : L"";
-      if (!uplinkConn && _wcsicmp(cName.c_str(), uplink_name.c_str()) == 0) {
+      if (!uplinkConn && has_uplink_guid && IsEqualGUID(item.second->guidId, desired_uplink_guid)) {
         uplinkConn = item.first;
         uplinkConn->AddRef();
-        LogTether("  Matched uplinkConn (exact): [" + WideToUtf8(cName) + "]");
+        LogTether("  Matched uplinkConn (GUID): [" + WideToUtf8(cName) + "]");
       }
-      if (!ncmConn && _wcsicmp(cName.c_str(), ncm_name.c_str()) == 0) {
+      if (!ncmConn && has_ncm_guid && IsEqualGUID(item.second->guidId, desired_ncm_guid)) {
         ncmConn = item.first;
         ncmConn->AddRef();
-        LogTether("  Matched ncmConn (exact): [" + WideToUtf8(cName) + "]");
+        target_ncm_name = cName;
+        LogTether("  Matched ncmConn (GUID): [" + WideToUtf8(cName) + "]");
       }
     }
 
-    // Pass 2: Case-insensitive fallback for matching adapters
+    // Pass 2: Exact Name Match (never colliding uplinkConn and ncmConn)
     if (!uplinkConn || !ncmConn) {
       for (auto &item : activeList) {
         std::wstring cName = item.second->pszwName ? item.second->pszwName : L"";
-        std::wstring dName = item.second->pszwDeviceName ? item.second->pszwDeviceName : L"";
-
-        if (!uplinkConn && CaseInsensitiveContains(cName, uplink_name)) {
+        if (!uplinkConn && item.first != ncmConn && _wcsicmp(cName.c_str(), uplink_name.c_str()) == 0) {
           uplinkConn = item.first;
           uplinkConn->AddRef();
-          LogTether("  Matched uplinkConn (fallback): [" + WideToUtf8(cName) + "]");
+          LogTether("  Matched uplinkConn (exact name): [" + WideToUtf8(cName) + "]");
         }
-        if (!ncmConn && item.first != uplinkConn &&
-            (CaseInsensitiveContains(cName, ncm_name) ||
-             CaseInsensitiveContains(dName, L"usbncm") ||
-             CaseInsensitiveContains(dName, L"apple mobile device ethernet") ||
-             (CaseInsensitiveContains(dName, L"apple") && CaseInsensitiveContains(dName, L"ethernet")))) {
+        if (!ncmConn && item.first != uplinkConn && _wcsicmp(cName.c_str(), ncm_name.c_str()) == 0) {
           ncmConn = item.first;
           ncmConn->AddRef();
           target_ncm_name = cName;
-          LogTether("  Matched ncmConn (fallback): [" + WideToUtf8(cName) + "] (" + WideToUtf8(dName) + ")");
+          LogTether("  Matched ncmConn (exact name): [" + WideToUtf8(cName) + "]");
+        }
+      }
+    }
+
+    // Pass 3: Apple-only device fallback for ncmConn (never match generic non-Apple UsbNcm uplinks!)
+    if (!ncmConn) {
+      for (auto &item : activeList) {
+        if (item.first == uplinkConn) {
+          continue;
+        }
+        std::wstring cName = item.second->pszwName ? item.second->pszwName : L"";
+        std::wstring dName = item.second->pszwDeviceName ? item.second->pszwDeviceName : L"";
+        if (CaseInsensitiveContains(dName, L"apple mobile device ethernet") ||
+            (CaseInsensitiveContains(dName, L"apple") && CaseInsensitiveContains(dName, L"ethernet"))) {
+          ncmConn = item.first;
+          ncmConn->AddRef();
+          target_ncm_name = cName;
+          LogTether("  Matched ncmConn (Apple device fallback): [" + WideToUtf8(cName) + "] (" + WideToUtf8(dName) + ")");
+          break;
         }
       }
     }
@@ -2319,7 +2418,7 @@ bool IPhoneTetherManager::ConfigureIcs(const std::wstring &uplink_name, const st
       item.first->Release();
     }
 
-    if (uplinkConn && ncmConn) {
+    if (uplinkConn && ncmConn && uplinkConn != ncmConn) {
       break;
     }
 
@@ -2333,7 +2432,7 @@ bool IPhoneTetherManager::ConfigureIcs(const std::wstring &uplink_name, const st
     }
   }
 
-  if (!uplinkConn || !ncmConn) {
+  if (!uplinkConn || !ncmConn || uplinkConn == ncmConn) {
     if (uplinkConn) uplinkConn->Release();
     if (ncmConn) ncmConn->Release();
     pNetShareMgr->Release();
@@ -2372,23 +2471,43 @@ bool IPhoneTetherManager::ConfigureIcs(const std::wstring &uplink_name, const st
     pCheckCol->Release();
   }
 
+  auto hrToHex = [](HRESULT h) {
+    std::ostringstream ss;
+    ss << "0x" << std::uppercase << std::hex << static_cast<uint32_t>(h);
+    return ss.str();
+  };
+
   // Configure Public sharing on Uplink
+  HRESULT hrPub = E_FAIL;
   INetSharingConfiguration *pUplinkConfig = nullptr;
   if (SUCCEEDED(pNetShareMgr->get_INetSharingConfigurationForINetConnection(uplinkConn, &pUplinkConfig)) && pUplinkConfig) {
-    pUplinkConfig->EnableSharing(tagSHARINGCONNECTIONTYPE::ICSSHARINGTYPE_PUBLIC);
+    hrPub = pUplinkConfig->EnableSharing(tagSHARINGCONNECTIONTYPE::ICSSHARINGTYPE_PUBLIC);
     pUplinkConfig->Release();
   }
 
   // Configure Private sharing on iPhone NCM adapter
+  HRESULT hrPriv = E_FAIL;
   INetSharingConfiguration *pNcmConfig = nullptr;
   if (SUCCEEDED(pNetShareMgr->get_INetSharingConfigurationForINetConnection(ncmConn, &pNcmConfig)) && pNcmConfig) {
-    pNcmConfig->EnableSharing(tagSHARINGCONNECTIONTYPE::ICSSHARINGTYPE_PRIVATE);
+    hrPriv = pNcmConfig->EnableSharing(tagSHARINGCONNECTIONTYPE::ICSSHARINGTYPE_PRIVATE);
     pNcmConfig->Release();
   }
 
   uplinkConn->Release();
   ncmConn->Release();
   pNetShareMgr->Release();
+
+  if (FAILED(hrPub) || FAILED(hrPriv)) {
+    error_msg = "Windows ICS EnableSharing failed (public=" + hrToHex(hrPub) +
+                ", private=" + hrToHex(hrPriv) + ")";
+    LogTether("ConfigureIcs failed for [" + WideToUtf8(uplink_name) + "] -> [" +
+              WideToUtf8(target_ncm_name) + "]: " + error_msg);
+    if (co_inited) CoUninitialize();
+    return false;
+  }
+
+  LogTether("ConfigureIcs succeeded: shared [" + WideToUtf8(uplink_name) +
+            "] -> [" + WideToUtf8(target_ncm_name) + "]");
 
   // Bounce link so iOS DHCP client re-requests lease immediately
   std::wstring bounceCmd = L"netsh.exe interface set interface name=\"" + target_ncm_name + L"\" admin=disable";
@@ -2511,6 +2630,8 @@ void IPhoneTetherManager::MonitorLoop()
         current_phone_name_.clear();
         current_adapter_name_.clear();
         current_adapter_if_index_ = 0;
+        configured_uplink_if_index_ = 0;
+        configured_ncm_if_index_ = 0;
         current_leased_ip_.clear();
       }
       std::this_thread::sleep_for(std::chrono::milliseconds(1000));
@@ -2539,9 +2660,10 @@ void IPhoneTetherManager::MonitorLoop()
 
     // 2. Check if Apple NCM adapter for this connected device is present AND active
     std::wstring ncm_name, ncm_desc;
+    std::string ncm_guid;
     uint32_t ncm_if_index = 0;
     bool is_ncm_up = false;
-    bool has_ncm = FindNcmAdapter(ncm_name, ncm_desc, ncm_if_index, is_ncm_up, active_pid);
+    bool has_ncm = FindNcmAdapter(ncm_name, ncm_desc, ncm_guid, ncm_if_index, is_ncm_up, active_pid);
 
     if (!has_ncm || !is_ncm_up) {
       {
@@ -2582,7 +2704,7 @@ void IPhoneTetherManager::MonitorLoop()
       LogTether("SET_MODE 3 sent. Waiting up to 12s for Apple CDC-NCM (MI_04) adapter to enumerate and come Up...");
       for (int i = 0; i < 24 && monitor_running_; ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
-        if (FindNcmAdapter(ncm_name, ncm_desc, ncm_if_index, is_ncm_up, active_pid) && is_ncm_up) {
+        if (FindNcmAdapter(ncm_name, ncm_desc, ncm_guid, ncm_if_index, is_ncm_up, active_pid) && is_ncm_up) {
           has_ncm = true;
           break;
         }
@@ -2598,7 +2720,7 @@ void IPhoneTetherManager::MonitorLoop()
         EnablePresentAppleNcmChildren(active_pid, false);
         for (int i = 0; i < 6 && monitor_running_; ++i) {
           std::this_thread::sleep_for(std::chrono::milliseconds(500));
-          if (FindNcmAdapter(ncm_name, ncm_desc, ncm_if_index, is_ncm_up, active_pid) && is_ncm_up) {
+          if (FindNcmAdapter(ncm_name, ncm_desc, ncm_guid, ncm_if_index, is_ncm_up, active_pid) && is_ncm_up) {
             has_ncm = true;
             break;
           }
@@ -2633,37 +2755,54 @@ void IPhoneTetherManager::MonitorLoop()
     std::wstring enableCmd = L"netsh.exe interface set interface name=\"" + ncm_name + L"\" admin=enable";
     RunHiddenCommand(enableCmd);
 
-    // 4. Find active internet uplink (Wi-Fi / Ethernet)
+    // 4. Find active internet uplink (wired Ethernet, USB Ethernet/NCM, or Wi-Fi)
     std::wstring uplink_name;
+    std::string uplink_guid;
     uint32_t uplink_if_index = 0;
-    if (!FindActiveUplink(uplink_name, uplink_if_index)) {
+    if (!FindActiveUplink(uplink_name, uplink_guid, uplink_if_index, ncm_if_index)) {
       {
         std::lock_guard<std::mutex> lock(state_mutex_);
         monitor_state_ = TetherMonitorState::Error;
         last_error_ = "No active internet connection (Wi-Fi / Ethernet) found on PC to share";
+        configured_uplink_if_index_ = 0;
       }
       std::this_thread::sleep_for(std::chrono::milliseconds(2000));
       continue;
     }
 
+    bool need_ics_configure = false;
     {
       std::lock_guard<std::mutex> lock(state_mutex_);
       current_uplink_name_ = uplink_name;
+      need_ics_configure = !running_ ||
+                           uplink_if_index != configured_uplink_if_index_ ||
+                           ncm_if_index != configured_ncm_if_index_;
     }
 
-    // 5. Configure ICS if not active
-    if (!running_) {
+    // 5. Configure (or reconfigure on live uplink change) Windows ICS
+    if (need_ics_configure) {
+      if (running_) {
+        LogTether("Active uplink or Apple NCM adapter changed (uplink " +
+                  std::to_string(configured_uplink_if_index_) + " -> " +
+                  std::to_string(uplink_if_index) + " [" + WideToUtf8(uplink_name) +
+                  "], ncm " + std::to_string(configured_ncm_if_index_) + " -> " +
+                  std::to_string(ncm_if_index) + "); reconfiguring ICS...");
+      }
       {
         std::lock_guard<std::mutex> lock(state_mutex_);
         monitor_state_ = TetherMonitorState::ConfiguringIcs;
+        current_leased_ip_.clear();
       }
 
       std::string ics_err;
-      if (!ConfigureIcs(uplink_name, ncm_name, ics_err)) {
+      if (!ConfigureIcs(uplink_name, uplink_guid, ncm_name, ncm_guid, ics_err)) {
         {
           std::lock_guard<std::mutex> lock(state_mutex_);
           monitor_state_ = TetherMonitorState::Error;
           last_error_ = ics_err;
+          running_ = false;
+          configured_uplink_if_index_ = 0;
+          configured_ncm_if_index_ = 0;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(2000));
         continue;
@@ -2673,6 +2812,8 @@ void IPhoneTetherManager::MonitorLoop()
         std::lock_guard<std::mutex> lock(state_mutex_);
         running_ = true;
         was_active_ = true;
+        configured_uplink_if_index_ = uplink_if_index;
+        configured_ncm_if_index_ = ncm_if_index;
       }
     }
 
@@ -2777,9 +2918,10 @@ bool IPhoneTetherManager::StopShare(bool full_revert, std::string &error_msg)
 
   // 2. Check if NCM adapter is currently active
   std::wstring ncm_name, ncm_desc;
+  std::string ncm_guid;
   uint32_t ncm_if = 0;
   bool ncm_up = false;
-  const bool had_ncm = FindNcmAdapter(ncm_name, ncm_desc, ncm_if, ncm_up, active_pid);
+  const bool had_ncm = FindNcmAdapter(ncm_name, ncm_desc, ncm_guid, ncm_if, ncm_up, active_pid);
 
   // 3. Keep ALL live & phantom MI_00 (PTP) devnodes disabled across SET_MODE 1 and
   //    stock USB re-enumeration so Windows WPD never opens a PTP session before AMDS
@@ -2885,6 +3027,8 @@ bool IPhoneTetherManager::StopShare(bool full_revert, std::string &error_msg)
     current_phone_name_.clear();
     current_adapter_name_.clear();
     current_adapter_if_index_ = 0;
+    configured_uplink_if_index_ = 0;
+    configured_ncm_if_index_ = 0;
     current_leased_ip_.clear();
     last_error_.clear();
   }
